@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -222,15 +223,18 @@ def scan_system() -> tuple[list[Pkg], list[str]]:
                if st.startswith("ii")]
         pkgs += apt
         sources.append(f"apt（{len(apt)}件）")
-    for py in ("python3", "python"):
-        if shutil.which(py):
+    # 実行中の Python（仮想環境内で実行すればその環境）を優先する
+    for py in [sys.executable] + [shutil.which(n) for n in ("python3", "python")]:
+        if py:
             out = run([py, "-m", "pip", "list", "--format=json", "--disable-pip-version-check"])
+            if not out.strip():
+                continue
             try:
                 pip = [Pkg("pip", norm_pip(p["name"]), p["version"], f"{py} -m pip") for p in json.loads(out or "[]")]
             except json.JSONDecodeError:
                 pip = []
             pkgs += pip
-            sources.append(f"pip（{len(pip)}件）")
+            sources.append(f"pip（{len(pip)}件、{py}）")
             break
     return pkgs, sources
 
@@ -355,17 +359,31 @@ def claude_review(candidates: list[Hit]) -> str:
     return res.stdout.strip() or res.stderr.strip()
 
 
-def run_osv(roots: list[Path]) -> str | None:
+def in_venv() -> bool:
+    return sys.prefix != sys.base_prefix
+
+
+def run_osv(roots: list[Path]) -> list[tuple[str, str]] | None:
+    """OSV-Scanner を実行し、(見出し, 出力) の一覧を返す。未インストールなら None。"""
     if not shutil.which("osv-scanner"):
         return None
+    base = ["osv-scanner", "scan", "source", "--verbosity", "error"]
     outs = []
     for r in roots:
-        cmd = ["osv-scanner", "scan", "source", "-r", "--verbosity", "error"]
+        cmd = base + ["-r"]
         for d in sorted(SKIP_DIRS):  # 独自スキャンと同じディレクトリを除外する
             cmd += ["--x-exclude", f"g:**/{d}"]  # ディレクトリ名だけの指定は深い階層に効かない
         res = subprocess.run(cmd + [str(r)], capture_output=True, text=True, timeout=900)
-        outs.append(res.stdout.strip() or res.stderr.strip())
-    return "\n\n".join(outs)
+        outs.append((f"ロックファイル（{r}）", res.stdout.strip() or res.stderr.strip()))
+    if in_venv():
+        # requirements.txt の下限指定ではなく、実際にインストールされているバージョンで照合する
+        freeze = run([sys.executable, "-m", "pip", "freeze", "--all", "--disable-pip-version-check"])
+        if freeze.strip():
+            with tempfile.TemporaryDirectory() as d:
+                Path(d, "requirements.txt").write_text(freeze, encoding="utf-8")
+                res = subprocess.run(base + [d], capture_output=True, text=True, timeout=900)
+            outs.append((f"実行中の仮想環境（{sys.prefix}）", res.stdout.strip() or res.stderr.strip()))
+    return outs
 
 
 # ---------------------------------------------------------------- output
@@ -443,8 +461,13 @@ def main() -> int:
         if osv is None:
             print("※ OSV-Scanner をインストールすると、既知の脆弱性すべてと照合できます: https://google.github.io/osv-scanner/")
         else:
-            print("■ OSV-Scanner（既知の脆弱性すべてとの照合）")
-            print(osv)
+            for label, out in osv:
+                print(f"■ OSV-Scanner: {label}")
+                print(out + "\n")
+            if any("requirements" in o for _, o in osv):
+                print("※ requirements.txt の範囲指定（>= など）は下限のバージョンで照合されるため、誤検知を含みます。"
+                      + ("実際の状態は「実行中の仮想環境」の結果を見てください。" if in_venv()
+                         else "実際の状態を調べるには、仮想環境の Python でこのスクリプトを実行してください。"))
     return 1 if confirmed else 0
 
 
