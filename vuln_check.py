@@ -360,7 +360,10 @@ def run_osv(roots: list[Path]) -> str | None:
         return None
     outs = []
     for r in roots:
-        res = subprocess.run(["osv-scanner", "scan", "source", "-r", str(r)], capture_output=True, text=True, timeout=900)
+        cmd = ["osv-scanner", "scan", "source", "-r", "--verbosity", "error"]
+        for d in sorted(SKIP_DIRS):  # 独自スキャンと同じディレクトリを除外する
+            cmd += ["--x-exclude", f"g:**/{d}"]  # ディレクトリ名だけの指定は深い階層に効かない
+        res = subprocess.run(cmd + [str(r)], capture_output=True, text=True, timeout=900)
         outs.append(res.stdout.strip() or res.stderr.strip())
     return "\n\n".join(outs)
 
