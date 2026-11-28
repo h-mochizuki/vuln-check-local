@@ -3,7 +3,7 @@ import json
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +63,79 @@ class MatchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             Path(d, f"{date.today().isoformat()}.json").write_text(json.dumps({"items": ITEMS}), encoding="utf-8")
             self.assertEqual(len(v.fetch_data(3, Path(d))), len(ITEMS))
+
+
+FIXTURE_LEGACY = ROOT / "tests" / "fixtures" / "legacy"
+
+
+def product(name, releases, purls=()):
+    return {"name": name, "label": name, "aliases": [],
+            "identifiers": [{"type": "purl", "id": p} for p in purls], "releases": releases}
+
+
+def release(name, eol=None, is_eol=False, latest=None, eoas=False):
+    return {"name": name, "eolFrom": eol, "isEol": is_eol, "isEoas": eoas,
+            "latest": {"name": latest} if latest else None}
+
+
+class ParserTest(unittest.TestCase):
+    def test_legacy_fixtures(self):
+        pkgs, _ = v.scan_lockfiles([FIXTURE_LEGACY])
+        got = {(p.ecosystem, p.name, p.version) for p in pkgs}
+        for expected in [
+            ("composer", "laravel/framework", "8.83.27"),
+            ("maven", "org.springframework.boot:spring-boot-starter-parent", "2.7.18"),
+            ("maven", "com.fasterxml.jackson.core:jackson-databind", "2.13.0"),  # ${property} を解決
+            ("maven", "org.springframework.boot:spring-boot", "3.0.13"),        # Gradle プラグイン
+            ("maven", "org.apache.commons:commons-lang3", "3.12.0"),
+            ("docker", "library/node", "16-alpine"),
+            ("docker", "library/postgres", "12.17"),
+            ("docker", "library/redis", "6.2"),
+            ("npm", "@angular/core", "12.2.17"),
+        ]:
+            self.assertIn(expected, got)
+        names = {p.name for p in pkgs if p.ecosystem == "docker"}
+        self.assertNotIn("library/nginx", names)  # タグなしは判定しない
+        self.assertFalse(any("$" in n for n in names))  # ${BASE_IMAGE} は判定しない
+        self.assertFalse(any(p.name == "x:y" for p in pkgs))  # コメント内の依存は無視
+
+    def test_docker_ref(self):
+        self.assertEqual(v._docker_pkg("docker.io/library/python:3.11", Path("x")).name, "library/python")
+        self.assertEqual(v._docker_pkg("bitnami/laravel:10.1", Path("x")).name, "bitnami/laravel")
+        self.assertEqual(v._docker_pkg("mcr.microsoft.com/dotnet/aspnet:8.0", Path("x")).name, "mcr.microsoft.com/dotnet/aspnet")
+        self.assertIsNone(v._docker_pkg("localhost:5000/app", Path("x")))
+
+
+class EolTest(unittest.TestCase):
+    def test_find_release(self):
+        p = product("python", [release("3.12"), release("3.1"), release("3")])
+        self.assertEqual(v.find_release(p, "3.12.4")["name"], "3.12")  # 最長一致
+        self.assertEqual(v.find_release(p, "3.10.1")["name"], "3")    # 3.1 に誤って一致しない
+        self.assertEqual(v.find_release(product("ubuntu", [release("24.04")]), "24.04.5")["name"], "24.04")
+        self.assertIsNone(v.find_release(product("x", [release("2")]), "1.0"))
+
+    def test_judge(self):
+        p = product("x", [
+            release("1", eol="2020-01-01", is_eol=True),
+            release("2", eol=(date.today() + timedelta(days=30)).isoformat()),
+            release("3", eol="2099-01-01", latest="3.5"),
+            release("4", eoas=True),
+            release("5", eol="2099-01-01", latest="5.0"),
+        ])
+        self.assertEqual([v.judge(p, ver, 180)[0] for ver in ("1.2", "2.0", "3.1", "4.0", "5.0")],
+                         ["eol", "soon", "outdated", "outdated", "ok"])
+
+    def test_scoped_purl_and_maven_group(self):
+        prods = [product("angular", [], ["pkg:npm/%40angular/core@12"]),
+                 product("spring-boot", [], ["pkg:maven/org.springframework.boot/spring-boot"])]
+        index, groups = v.build_purl_index(prods)
+        self.assertIn("pkg:npm/@angular/core", index)
+        self.assertEqual(groups["org.springframework.boot"]["name"], "spring-boot")
+        self.assertEqual(v.pkg_purl(v.Pkg("maven", "g.h:a", "1", "x")), "pkg:maven/g.h/a")
+
+    def test_upstream_version(self):
+        self.assertEqual(v.upstream_version("1:2.3.4-1ubuntu1"), "2.3.4")
+        self.assertEqual(v.upstream_version("16+257build1"), "16")
 
 
 if __name__ == "__main__":

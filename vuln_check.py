@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vuln-digest-ja の日次データを取得し、このマシンのローカル環境と照合する。
+"""vuln-digest-ja の日次データと endoflife.date の EOL 情報を取得し、このマシンのローカル環境と照合する。
 
 - 環境の情報はどこにも送信しない（取得するのは公開済みの脆弱性データのみ）
 - Python 3.9 以上の標準ライブラリだけで動作する（poetry.lock / uv.lock は 3.11 以上）
@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -174,7 +175,80 @@ def parse_go_mod(path: Path) -> list[Pkg]:
     return out
 
 
+def parse_composer_lock(path: Path) -> list[Pkg]:
+    d = json.loads(path.read_text(encoding="utf-8"))
+    return [Pkg("composer", p["name"].lower(), str(p["version"]).lstrip("v"), str(path))
+            for sec in ("packages", "packages-dev") for p in d.get(sec) or [] if "name" in p and "version" in p]
+
+
+def _xml_tag(block: str, tag: str) -> str | None:
+    m = re.search(rf"<{tag}>\s*([^<]+?)\s*</{tag}>", block)
+    return m.group(1) if m else None
+
+
+def parse_pom(path: Path) -> list[Pkg]:
+    text = re.sub(r"<!--.*?-->", "", path.read_text(encoding="utf-8"), flags=re.S)
+    props = {}
+    pm = re.search(r"<properties>(.*?)</properties>", text, re.S)
+    if pm:
+        props = dict(re.findall(r"<([\w.\-]+)>\s*([^<]+?)\s*</\1>", pm.group(1)))
+    out = []
+    for block in re.findall(r"<parent>(.*?)</parent>", text, re.S) + re.findall(r"<dependency>(.*?)</dependency>", text, re.S):
+        g, a, v = _xml_tag(block, "groupId"), _xml_tag(block, "artifactId"), _xml_tag(block, "version")
+        if v and v.startswith("${"):
+            v = props.get(v[2:-1])
+        if g and a and v and "$" not in v:
+            out.append(Pkg("maven", f"{g}:{a}", v, str(path)))
+    return out
+
+
+def parse_gradle(path: Path) -> list[Pkg]:
+    text = path.read_text(encoding="utf-8")
+    out = [Pkg("maven", f"{g}:{a}", v, str(path))
+           for g, a, v in re.findall(r"""['"]([\w.\-]+):([\w.\-]+):(\d[\w.\-]*)['"]""", text)]
+    for v in re.findall(r"""id\s*\(?\s*['"]org\.springframework\.boot['"]\s*\)?\s*version\s*['"]([^'"]+)['"]""", text):
+        out.append(Pkg("maven", "org.springframework.boot:spring-boot", v, str(path)))
+    return out
+
+
+def _docker_pkg(ref: str, path: Path) -> Pkg | None:
+    ref = ref.split("@")[0]
+    if "$" in ref or ":" not in ref.rsplit("/", 1)[-1]:
+        return None  # 変数やタグなし（latest 扱い）は判定できない
+    image, tag = ref.rsplit(":", 1)
+    parts = image.split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0]):
+        if parts[0] not in ("docker.io", "index.docker.io"):
+            return Pkg("docker", image.lower(), tag, str(path))  # Docker Hub 以外はそのまま
+        parts = parts[1:]
+    if len(parts) == 1:
+        parts = ["library"] + parts
+    return Pkg("docker", "/".join(parts).lower(), tag, str(path))
+
+
+def parse_dockerfile(path: Path) -> list[Pkg]:
+    out = []
+    for ref in re.findall(r"^\s*FROM\s+(?:--\S+\s+)*(\S+)", path.read_text(encoding="utf-8"), re.M | re.I):
+        p = _docker_pkg(ref, path)
+        if p:
+            out.append(p)
+    return out
+
+
+def parse_compose(path: Path) -> list[Pkg]:
+    out = []
+    for ref in re.findall(r"""^\s*image:\s*['"]?([^\s'"#]+)""", path.read_text(encoding="utf-8"), re.M):
+        p = _docker_pkg(ref, path)
+        if p:
+            out.append(p)
+    return out
+
+
 LOCKFILES = {
+    "composer.lock": parse_composer_lock,
+    "pom.xml": parse_pom,
+    "build.gradle": parse_gradle,
+    "build.gradle.kts": parse_gradle,
     "package-lock.json": parse_package_lock,
     "npm-shrinkwrap.json": parse_package_lock,
     "yarn.lock": parse_yarn_lock,
@@ -195,6 +269,10 @@ def scan_lockfiles(roots: list[Path]) -> tuple[list[Pkg], list[str]]:
                 parser = LOCKFILES.get(fn)
                 if parser is None and re.match(r"^requirements.*\.txt$", fn):
                     parser = parse_requirements
+                if parser is None and re.match(r"^(Dockerfile|Containerfile)(\..+)?$|.+\.Dockerfile$", fn):
+                    parser = parse_dockerfile
+                if parser is None and re.match(r"^(docker-)?compose(\..+)?\.ya?ml$", fn):
+                    parser = parse_compose
                 if parser is None:
                     continue
                 path = Path(dirpath) / fn
@@ -276,7 +354,7 @@ class Hit:
     extra: dict = field(default_factory=dict)
 
 
-ECO_MAP = {"npm": "npm", "pip": "pip", "go": "go"}
+ECO_MAP = {"npm": "npm", "pip": "pip", "go": "go", "composer": "composer", "maven": "maven"}
 
 
 def match_packages(items: list[dict], pkgs: list[Pkg]) -> list[Hit]:
@@ -367,7 +445,8 @@ def run_osv(roots: list[Path]) -> list[tuple[str, str]] | None:
     """OSV-Scanner を実行し、(見出し, 出力) の一覧を返す。未インストールなら None。"""
     if not shutil.which("osv-scanner"):
         return None
-    base = ["osv-scanner", "scan", "source", "--verbosity", "error"]
+    # --x-flag-deprecated-packages: パッケージ管理側で非推奨にされたバージョンも報告する
+    base = ["osv-scanner", "scan", "source", "--verbosity", "error", "--x-flag-deprecated-packages"]
     outs = []
     for r in roots:
         cmd = base + ["-r"]
@@ -384,6 +463,233 @@ def run_osv(roots: list[Path]) -> list[tuple[str, str]] | None:
                 res = subprocess.run(base + [d], capture_output=True, text=True, timeout=900)
             outs.append((f"実行中の仮想環境（{sys.prefix}）", res.stdout.strip() or res.stderr.strip()))
     return outs
+
+
+# ---------------------------------------------------------------- EOL
+
+EOL_URL = "https://endoflife.date/api/v1/products/full"
+EOL_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "vuln-check-local" / "eol-products.json"
+PURL_TYPE = {"npm": "npm", "pip": "pypi", "go": "golang", "composer": "composer", "maven": "maven", "docker": "docker"}
+# /etc/os-release の ID → endoflife.date の製品名（同名のものは不要）
+OS_ALIAS = {"rhel": "rhel", "rocky": "rocky-linux", "almalinux": "almalinux", "amzn": "amazon-linux",
+            "alpine": "alpine-linux", "centos": "centos", "ol": "oracle-linux", "sles": "sles", "opensuse-leap": "opensuse"}
+# java -version の出力に含まれる文字列 → 製品名
+JAVA_VENDOR = [("Temurin", "eclipse-temurin"), ("Corretto", "amazon-corretto"), ("Zulu", "azul-zulu"),
+               ("Microsoft", "microsoft-build-of-openjdk"), ("Red_Hat", "redhat-build-of-openjdk"),
+               ("Java(TM)", "oracle-jdk")]
+RUNTIMES = [  # (製品名, コマンド, バージョンを取り出す正規表現)
+    ("python", ["python3", "--version"], r"Python (\d+\.\d+\.\d+)"),
+    ("nodejs", ["node", "--version"], r"v(\d+\.\d+\.\d+)"),
+    ("go", ["go", "version"], r"go(\d+\.\d+(?:\.\d+)?)"),
+    ("php", ["php", "--version"], r"PHP (\d+\.\d+\.\d+)"),
+    ("ruby", ["ruby", "--version"], r"ruby (\d+\.\d+\.\d+)"),
+    ("java", ["java", "-version"], r'version "(\d+(?:\.\d+)*)'),
+]
+
+
+def load_eol_products(max_age_hours: int = 24) -> list[dict]:
+    """endoflife.date の全製品データを取得する（1日キャッシュ）。取得失敗時は古いキャッシュを使う。"""
+    import time
+    fresh = EOL_CACHE.exists() and time.time() - EOL_CACHE.stat().st_mtime < max_age_hours * 3600
+    if not fresh:
+        try:
+            req = urllib.request.Request(EOL_URL, headers={"User-Agent": "vuln-check-local/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as res:
+                body = res.read()
+            json.loads(body)  # 壊れたデータでキャッシュを上書きしない
+            EOL_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            EOL_CACHE.write_bytes(body)
+        except Exception as e:
+            if not EOL_CACHE.exists():
+                raise
+            print(f"[warn] EOL データを取得できなかったため、キャッシュを使います: {e}", file=sys.stderr)
+    return json.loads(EOL_CACHE.read_text(encoding="utf-8"))["result"]
+
+
+def build_purl_index(products: list[dict]) -> tuple[dict[str, dict], dict[str, dict]]:
+    """purl → 製品 と、Maven の groupId → 製品（その groupId が1製品だけのもの）を作る。"""
+    index, groups = {}, {}
+    for p in products:
+        for ident in p.get("identifiers", []):
+            if ident["type"] != "purl":
+                continue
+            purl = urllib.parse.unquote(ident["id"]).split("?")[0].lower()
+            head, _, tail = purl.rpartition("/")  # バージョン（@x）は最後の要素だけから除く（@angular/core 対策）
+            purl = f"{head}/{tail.split('@')[0]}"
+            index.setdefault(purl, p)
+            if purl.startswith("pkg:maven/"):
+                groups.setdefault(purl.split("/")[1], set()).add(p["name"])
+    by_name = {p["name"]: p for p in products}
+    return index, {g: by_name[next(iter(n))] for g, n in groups.items() if len(n) == 1}
+
+
+def pkg_purl(p: Pkg) -> str | None:
+    t = PURL_TYPE.get(p.ecosystem)
+    if not t:
+        return None
+    name = p.name.replace(":", "/") if t == "maven" else p.name
+    return f"pkg:{t}/{name}".lower()
+
+
+def upstream_version(v: str) -> str:
+    """Debian 形式（1:2.3.4-1ubuntu1、16+257）から上流のバージョンを取り出す。"""
+    v = v.split(":", 1)[-1]
+    return re.split(r"[-+~]", v, 1)[0]
+
+
+def find_release(product: dict, version: str) -> dict | None:
+    """バージョンに対応するリリース系列（例: 3.12.4 → "3.12"）を探す。最も長く一致するものを選ぶ。"""
+    vparts = re.findall(r"\d+", version)
+    best, best_len = None, 0
+    for rel in product.get("releases", []):
+        rparts = rel["name"].split(".")
+        if not all(x.isdigit() for x in rparts):
+            continue
+        n = len(rparts)
+        if vparts[:n] == [str(int(x)) for x in rparts] or vparts[:n] == rparts:
+            if n > best_len:
+                best, best_len = rel, n
+    return best
+
+
+@dataclass
+class EolResult:
+    product: str
+    label: str
+    version: str
+    cycle: str
+    status: str  # eol / soon / outdated / ok
+    eol_date: str | None
+    latest: str | None
+    note: str
+    where: list[str]
+
+
+STATUS_LABEL = {"eol": "🔴 EOL 済み", "soon": "🟠 まもなく EOL", "outdated": "🟡 サポート中だが古い", "ok": "✅ 問題なし"}
+STATUS_ORDER = {"eol": 0, "soon": 1, "outdated": 2, "ok": 3}
+
+
+def judge(product: dict, version: str, warn_days: int) -> tuple[str, dict] | None:
+    rel = find_release(product, version)
+    if rel is None:
+        return None
+    eol_from = rel.get("eolFrom")
+    if rel.get("isEol"):
+        status = "eol"
+    elif eol_from and date.fromisoformat(eol_from) <= date.today() + timedelta(days=warn_days):
+        status = "soon"
+    elif rel.get("isEoas") or ((rel.get("latest") or {}).get("name")
+                               and parse_version(version) < parse_version(rel["latest"]["name"])):
+        status = "outdated"  # 通常サポート終了（セキュリティ修正のみ）も更新を計画すべきものとして扱う
+    else:
+        status = "ok"
+    return status, rel
+
+
+def detect_os() -> list[tuple[str, str, str]]:
+    """(製品名, バージョン, 検出元) の一覧。"""
+    path = Path("/etc/os-release")
+    if not path.exists():
+        return []
+    info = dict(re.findall(r'^(\w+)="?([^"\n]*)"?', path.read_text(encoding="utf-8"), re.M))
+    os_id, ver = info.get("ID", "").lower(), info.get("VERSION_ID", "")
+    # VERSION にポイントリリースがあれば使う（例: "24.04.3 LTS (Noble Numbat)"）
+    m = re.match(r"(\d+(?:\.\d+)+)", info.get("VERSION", ""))
+    if m and m.group(1).startswith(ver):
+        ver = m.group(1)
+    return [(OS_ALIAS.get(os_id, os_id), ver, "/etc/os-release")] if os_id and ver else []
+
+
+def detect_runtimes() -> list[tuple[str, str, str]]:
+    found = []
+    for product, cmd, pattern in RUNTIMES:
+        exe = shutil.which(cmd[0])
+        if not exe:
+            continue
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        out = res.stdout + res.stderr
+        m = re.search(pattern, out)
+        if not m:
+            continue
+        version = m.group(1)
+        if product == "java":
+            product = next((p for key, p in JAVA_VENDOR if key in out), "eclipse-temurin")
+            if version.startswith("1."):  # 1.8.0 → 8
+                version = version.split(".")[1]
+        found.append((product, version, f"{' '.join(cmd)}（{exe}）"))
+    return found
+
+
+def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> tuple[list[EolResult], int]:
+    products = load_eol_products()
+    by_name = {p["name"]: p for p in products}
+    for p in products:
+        for alias in p.get("aliases") or []:
+            by_name.setdefault(alias, p)
+    purl_index, maven_groups = build_purl_index(products)
+
+    targets: list[tuple[dict, str, str]] = []  # (製品, バージョン, 検出元)
+    for name, ver, where in (detect_os() + detect_runtimes()) if include_system else []:
+        if name in by_name:
+            targets.append((by_name[name], ver, where))
+    for p in pkgs:
+        prod = None
+        if p.ecosystem == "apt":
+            prod = purl_index.get(f"pkg:deb/ubuntu/{p.name}") or purl_index.get(f"pkg:deb/debian/{p.name}")
+            ver = upstream_version(p.version)
+        else:
+            purl = pkg_purl(p)
+            prod = purl_index.get(purl) if purl else None
+            if prod is None and p.ecosystem == "maven":
+                prod = maven_groups.get(p.name.split(":")[0].lower())
+            if prod is None and p.ecosystem == "docker" and p.name.startswith("library/"):
+                prod = by_name.get(p.name.split("/", 1)[1])  # ubuntu:22.04 など、purl のない公式イメージ
+            ver = p.version
+        if prod:
+            targets.append((prod, ver, p.where))
+
+    grouped: dict[tuple[str, str], EolResult] = {}
+    for prod, ver, where in targets:
+        j = judge(prod, ver, warn_days)
+        if j is None:
+            continue
+        status, rel = j
+        key = (prod["name"], ver)
+        if key in grouped:
+            r = grouped[key]
+            if where not in r.where:
+                r.where.append(where)
+                if where == "apt" and "OS のパッケージ" not in r.note:
+                    r.note = "、".join(x for x in (r.note, "OS のパッケージ。修正はディストリビューションがバックポートすることがあるため、OS の EOL を優先して判断") if x)
+            continue
+        notes = []
+        if rel.get("isEoas") and status not in ("eol",):
+            notes.append("通常サポートは終了（セキュリティ修正のみ）")
+        if rel.get("isLts"):
+            notes.append("LTS")
+        if where == "apt" or where.split("（")[-1].startswith("/usr/bin/"):
+            notes.append("OS のパッケージ。修正はディストリビューションがバックポートすることがあるため、OS の EOL を優先して判断")
+        if rel.get("eoesFrom") and status == "eol" and not rel.get("isEoes"):
+            notes.append(f"延長サポート（多くは有償）は {rel['eoesFrom']} まで")
+        grouped[key] = EolResult(prod["name"], prod.get("label", prod["name"]), ver, rel["name"], status,
+                                 rel.get("eolFrom"), (rel.get("latest") or {}).get("name"), "、".join(notes), [where])
+    results = sorted(grouped.values(), key=lambda r: (STATUS_ORDER[r.status], r.product))
+    return results, len(targets)
+
+
+def fmt_eol(r: EolResult) -> str:
+    eol = f"EOL: {r.eol_date}" if r.eol_date else "EOL: 未定"
+    latest = f" ／ 系列の最新: {r.latest}" if r.latest and r.latest != r.version else ""
+    lines = [f"  {STATUS_LABEL[r.status]}  {r.label} {r.version}（系列 {r.cycle}） {eol}{latest}"]
+    if r.note:
+        lines.append(f"      備考: {r.note}")
+    shown = r.where[:3] + ([f"ほか{len(r.where) - 3}か所"] if len(r.where) > 3 else [])
+    lines.append(f"      検出元: {', '.join(shown)}")
+    lines.append(f"      詳細: https://endoflife.date/{r.product}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- output
@@ -413,9 +719,11 @@ def main() -> int:
     ap.add_argument("paths", nargs="*", default=["."], help="ロックファイルを探すディレクトリ（既定: カレント）")
     ap.add_argument("--days", type=int, default=7, help="何日分のまとめと照合するか（既定: 7）")
     ap.add_argument("--data-dir", type=Path, help="データを取得せず、このディレクトリの YYYY-MM-DD.json を使う")
-    ap.add_argument("--no-system", action="store_true", help="apt / pip のインストール済みパッケージを調べない")
+    ap.add_argument("--no-system", action="store_true", help="OS・ランタイム・apt / pip のインストール済みパッケージを調べない")
     ap.add_argument("--no-osv", action="store_true", help="OSV-Scanner があっても実行しない")
     ap.add_argument("--claude", action="store_true", help="製品名の候補をローカルの claude で絞り込む")
+    ap.add_argument("--no-eol", action="store_true", help="EOL（サポート終了）の判定を行わない")
+    ap.add_argument("--eol-warn-days", type=int, default=180, help="「まもなく EOL」とみなす日数（既定: 180）")
     ap.add_argument("--json", action="store_true", help="結果を JSON で出力する")
     args = ap.parse_args()
 
@@ -430,13 +738,23 @@ def main() -> int:
     confirmed.sort(key=key)
     candidates.sort(key=key)
 
+    eol_results, eol_error = [], None
+    if not args.no_eol:
+        try:
+            eol_results, _ = check_eol(lock_pkgs + sys_pkgs, args.eol_warn_days, include_system=not args.no_system)
+        except Exception as e:  # EOL データが取れなくても脆弱性の照合結果は出す
+            eol_error = f"{type(e).__name__}: {e}"
+    needs_action = bool(confirmed) or any(r.status == "eol" for r in eol_results)
+
     if args.json:
         print(json.dumps({
             "checked_items": len(items),
             "confirmed": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason, **h.extra} for h in confirmed],
             "candidates": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason} for h in candidates],
+            "eol": [vars(r) for r in eol_results],
+            "eol_error": eol_error,
         }, ensure_ascii=False, indent=2))
-        return 1 if confirmed else 0
+        return 1 if needs_action else 0
 
     print(f"照合対象: 直近{args.days}日分のまとめ（{len(items)}件）")
     print(f"ロックファイル: {len(lock_files)}個" + ("".join(f"\n  - {f}" for f in lock_files) if lock_files else ""))
@@ -455,6 +773,17 @@ def main() -> int:
         print("\n■ Claude による絞り込み")
         print(claude_review(candidates))
 
+    if not args.no_eol:
+        print()
+        if eol_error:
+            print(f"■ EOL（サポート終了）: 判定できませんでした（{eol_error}）")
+        else:
+            counts = {k: sum(1 for r in eol_results if r.status == k) for k in STATUS_LABEL}
+            print(f"■ EOL（サポート終了）: {len(eol_results)}件"
+                  f"（EOL 済み {counts['eol']}・まもなく {counts['soon']}・古い {counts['outdated']}・問題なし {counts['ok']}）")
+            for r in eol_results:
+                print(fmt_eol(r))
+
     if not args.no_osv:
         osv = run_osv(roots)
         print()
@@ -468,7 +797,7 @@ def main() -> int:
                 print("※ requirements.txt の範囲指定（>= など）は下限のバージョンで照合されるため、誤検知を含みます。"
                       + ("実際の状態は「実行中の仮想環境」の結果を見てください。" if in_venv()
                          else "実際の状態を調べるには、仮想環境の Python でこのスクリプトを実行してください。"))
-    return 1 if confirmed else 0
+    return 1 if needs_action else 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,5 @@
+services:
+  db:
+    image: postgres:12.17
+  cache:
+    image: "redis:6.2"
