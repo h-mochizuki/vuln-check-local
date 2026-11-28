@@ -99,6 +99,20 @@ class ParserTest(unittest.TestCase):
         self.assertFalse(any("$" in n for n in names))  # ${BASE_IMAGE} は判定しない
         self.assertFalse(any(p.name == "x:y" for p in pkgs))  # コメント内の依存は無視
 
+    def test_osv_lockfile_args(self):
+        args = v.osv_lockfile_args([Path("C:/dev/app/package-lock.json"), Path("/a/requirements-dev.txt"),
+                                    Path("/a/Dockerfile"), Path("/a/build.gradle"), Path("/a/gradle.lockfile")])
+        self.assertEqual(args, ["-L", f"package-lock.json:{Path('C:/dev/app/package-lock.json')}",
+                                "-L", f"requirements.txt:{Path('/a/requirements-dev.txt')}",
+                                "-L", f"gradle.lockfile:{Path('/a/gradle.lockfile')}"])
+
+    def test_gradle_lockfile(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d, "gradle.lockfile")
+            f.write_text("# comment\norg.springframework.boot:spring-boot:2.7.18=compileClasspath\nempty=annotationProcessor\n", encoding="utf-8")
+            self.assertEqual([(p.name, p.version) for p in v.parse_gradle_lockfile(f)],
+                             [("org.springframework.boot:spring-boot", "2.7.18")])
+
     def test_docker_ref(self):
         self.assertEqual(v._docker_pkg("docker.io/library/python:3.11", Path("x")).name, "library/python")
         self.assertEqual(v._docker_pkg("bitnami/laravel:10.1", Path("x")).name, "bitnami/laravel")
