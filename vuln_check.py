@@ -564,6 +564,15 @@ class EolResult:
     note: str
     where: list[str]
 
+    @property
+    def os_provided(self) -> bool:
+        """検出元がすべて OS のパッケージ（apt や /usr/bin）なら True。修正はディストリビューションが提供する。"""
+        return all(is_os_source(w) for w in self.where)
+
+
+def is_os_source(where: str) -> bool:
+    return where == "apt" or where.split("（")[-1].startswith("/usr/bin/")
+
 
 STATUS_LABEL = {"eol": "🔴 EOL 済み", "soon": "🟠 まもなく EOL", "outdated": "🟡 サポート中だが古い", "ok": "✅ 問題なし"}
 STATUS_ORDER = {"eol": 0, "soon": 1, "outdated": 2, "ok": 3}
@@ -662,7 +671,7 @@ def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> t
             r = grouped[key]
             if where not in r.where:
                 r.where.append(where)
-                if where == "apt" and "OS のパッケージ" not in r.note:
+                if is_os_source(where) and "OS のパッケージ" not in r.note:
                     r.note = "、".join(x for x in (r.note, "OS のパッケージ。修正はディストリビューションがバックポートすることがあるため、OS の EOL を優先して判断") if x)
             continue
         notes = []
@@ -670,7 +679,7 @@ def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> t
             notes.append("通常サポートは終了（セキュリティ修正のみ）")
         if rel.get("isLts"):
             notes.append("LTS")
-        if where == "apt" or where.split("（")[-1].startswith("/usr/bin/"):
+        if is_os_source(where):
             notes.append("OS のパッケージ。修正はディストリビューションがバックポートすることがあるため、OS の EOL を優先して判断")
         if rel.get("eoesFrom") and status == "eol" and not rel.get("isEoes"):
             notes.append(f"延長サポート（多くは有償）は {rel['eoesFrom']} まで")
@@ -683,7 +692,8 @@ def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> t
 def fmt_eol(r: EolResult) -> str:
     eol = f"EOL: {r.eol_date}" if r.eol_date else "EOL: 未定"
     latest = f" ／ 系列の最新: {r.latest}" if r.latest and r.latest != r.version else ""
-    lines = [f"  {STATUS_LABEL[r.status]}  {r.label} {r.version}（系列 {r.cycle}） {eol}{latest}"]
+    mark = "（OS のパッケージのため終了コードの対象外）" if r.status == "eol" and r.os_provided else ""
+    lines = [f"  {STATUS_LABEL[r.status]}{mark}  {r.label} {r.version}（系列 {r.cycle}） {eol}{latest}"]
     if r.note:
         lines.append(f"      備考: {r.note}")
     shown = r.where[:3] + ([f"ほか{len(r.where) - 3}か所"] if len(r.where) > 3 else [])
@@ -744,14 +754,15 @@ def main() -> int:
             eol_results, _ = check_eol(lock_pkgs + sys_pkgs, args.eol_warn_days, include_system=not args.no_system)
         except Exception as e:  # EOL データが取れなくても脆弱性の照合結果は出す
             eol_error = f"{type(e).__name__}: {e}"
-    needs_action = bool(confirmed) or any(r.status == "eol" for r in eol_results)
+    # OS のパッケージの EOL は、OS のサポート期間中はディストリビューションが修正するため終了コードに含めない
+    needs_action = bool(confirmed) or any(r.status == "eol" and not r.os_provided for r in eol_results)
 
     if args.json:
         print(json.dumps({
             "checked_items": len(items),
             "confirmed": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason, **h.extra} for h in confirmed],
             "candidates": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason} for h in candidates],
-            "eol": [vars(r) for r in eol_results],
+            "eol": [{**vars(r), "os_provided": r.os_provided} for r in eol_results],
             "eol_error": eol_error,
         }, ensure_ascii=False, indent=2))
         return 1 if needs_action else 0

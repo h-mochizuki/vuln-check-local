@@ -133,6 +133,13 @@ class EolTest(unittest.TestCase):
         self.assertEqual(groups["org.springframework.boot"]["name"], "spring-boot")
         self.assertEqual(v.pkg_purl(v.Pkg("maven", "g.h:a", "1", "x")), "pkg:maven/g.h/a")
 
+    def test_os_provided(self):
+        r = lambda where: v.EolResult("perl", "Perl", "5.38.2", "5.38", "eol", None, None, "", where)
+        self.assertTrue(r(["apt"]).os_provided)
+        self.assertTrue(r(["python3 --version（/usr/bin/python3）", "apt"]).os_provided)
+        self.assertFalse(r(["apt", "/srv/app/Dockerfile"]).os_provided)  # アプリ側でも使っていれば対象
+        self.assertFalse(r(["node --version（/home/u/.nvm/versions/node/v16/bin/node）"]).os_provided)
+
     def test_upstream_version(self):
         self.assertEqual(v.upstream_version("1:2.3.4-1ubuntu1"), "2.3.4")
         self.assertEqual(v.upstream_version("16+257build1"), "16")
