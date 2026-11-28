@@ -1,0 +1,11 @@
+plugins {
+    id 'com.github.node-gradle.node' version '7.0.2'
+}
+node {
+    version = '20.11.1'    // Node.js LTS version
+    npmVersion = '10.2.4'
+    download = true
+}
+ext {
+    defaultLanguage = 'typescript'
+}

@@ -127,6 +127,8 @@ class ParserTest(unittest.TestCase):
             ("ruby", "2.7.8", False),             # terraform は対象外
             ("java", "8", False),                 # pom.xml の 1.8 → 8
             ("java", "21", False),                # build.gradle.kts
+            ("node", "20.11.1", False),           # gradle-node-plugin（Groovy）
+            ("node", "22.12.0", False),           # gradle-node-plugin（Kotlin DSL）
         })
 
     def test_docker_ref(self):
