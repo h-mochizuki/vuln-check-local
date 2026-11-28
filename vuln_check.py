@@ -297,6 +297,10 @@ def parse_gradle(path: Path) -> list[Pkg]:
             or re.search(r"""sourceCompatibility\s*=\s*(?:JavaVersion\.VERSION_)?['"]?([\d._]+)""", text))
     if java:
         out += _decls(runtime_decl("java", java.group(1).replace("_", "."), path, "Java のバージョン指定"))
+    # gradle-node-plugin（com.github.node-gradle.node）の node { version = '20.11.1' }。download = true ならこの版を使う
+    node = re.search(r"""\bnode\s*\{[^{}]*?\bversion(?:\s*=\s*|\.set\(\s*)['"]([^'"]+)['"]""", text, re.S)
+    if node:
+        out += _decls(runtime_decl("node", node.group(1), path, "gradle-node-plugin の node.version"))
     return out
 
 
