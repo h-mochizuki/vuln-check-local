@@ -21,7 +21,7 @@ curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vu
 | オプション | 説明 |
 |---|---|
 | `--days N` | 直近 N 日分のまとめと照合する（既定: 7） |
-| `--no-system` | OS・ランタイム・apt / pip のインストール済みパッケージを調べない |
+| `--no-system` | OS・ランタイム・apt / rpm / pip のインストール済みパッケージを調べない |
 | `--no-eol` | EOL の判定を行わない |
 | `--eol-warn-days N` | EOL まで N 日以内のものを「まもなく EOL」とする（既定: 180） |
 | `--no-osv` | OSV-Scanner があっても実行しない |
@@ -31,7 +31,58 @@ curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vu
 
 Python の仮想環境を調べるときは、その環境の Python で実行してください（例: `.venv/bin/python vuln_check.py .`）。`pip list` との照合がその環境で行われます。OSV-Scanner がある場合は、実際にインストールされているバージョン（`pip freeze`）での照合も行います。`requirements.txt` の `>=` などの範囲指定は下限の値で照合されるため、誤検知を含むことがあります。
 
-終了コードは、脆弱性の「該当」または「EOL 済み」が1件以上あれば `1`、なければ `0` です。ただし、OS のパッケージ（apt や `/usr/bin` のランタイム）の「EOL 済み」は、OS のサポート期間中はディストリビューションが修正を提供するため、表示はしますが終了コードには含めません。cron などで使えます。
+終了コードは、脆弱性の「該当」または「EOL 済み」が1件以上あれば `1`、なければ `0` です。ただし、OS のパッケージ（apt・rpm や `/usr/bin` のランタイム）の「EOL 済み」は、OS のサポート期間中はディストリビューションが修正を提供するため、表示はしますが終了コードには含めません。cron などで使えます。
+
+## OS ごとの実行方法
+
+Python 3.9 以上が必要です（`poetry.lock` / `uv.lock` の読み取りは 3.11 以上）。
+
+| OS | Python | 調べられるもの |
+|---|---|---|
+| Ubuntu / Debian | 標準の `python3` | すべて |
+| RHEL 9 系（Rocky、Alma を含む） | 標準の `python3`（3.9） | すべて |
+| RHEL 8 系 | `python3.11` などを追加で入れる（標準の `python3` は 3.6 のため動きません） | すべて |
+| Windows | python.org 版または winget 版の Python | ロックファイル、pip、言語ランタイム、コンテナ（OS 自体の EOL は判定しません） |
+
+### Ubuntu / Debian
+
+```bash
+curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py | python3 - ~/projects
+```
+
+### RHEL
+
+```bash
+# RHEL 9 系: 標準の python3 で動きます
+curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py | python3 - ~/projects
+
+# RHEL 8 系: 標準の python3 は 3.6 なので、3.9 以上を入れて使います
+sudo dnf install -y python3.11
+curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py | python3.11 - ~/projects
+```
+
+- rpm でインストールしたパッケージ（httpd、nginx、MariaDB など）も、`rpm -qa` で調べます。
+- RHEL の AppStream のパッケージは、Red Hat がバックポートで修正するため、本家の EOL を過ぎていても終了コードの対象外です。ただし、AppStream は OS より先にサポートが終わることがあるので、[Red Hat Enterprise Linux Application Streams Life Cycle](https://access.redhat.com/support/policy/updates/rhel-app-streams-life-cycle) もあわせて確認してください。
+- OSV-Scanner を使う場合は、[リリースページ](https://github.com/google/osv-scanner/releases)から `osv-scanner_linux_amd64` をダウンロードして PATH の通った場所に置いてください。
+
+### Windows（PowerShell）
+
+```powershell
+# Python と OSV-Scanner（任意）を入れる
+winget install Python.Python.3.12
+winget install Google.OSVScanner
+
+# スクリプトをダウンロードして実行する
+curl.exe -sSL -o vuln_check.py https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py
+py -X utf8 vuln_check.py C:\work\project
+
+# 仮想環境を調べる場合は、その環境の Python で実行する
+C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
+```
+
+- `-X utf8` を付けると、結果の絵文字（🔴 など）も正しく表示・保存できます。付けない場合、表示できない文字は `?` になります。
+- PowerShell のパイプ（`irm ... | py -`）で直接実行すると文字化けすることがあるため、ダウンロードしてから実行してください。
+- Windows 自体のバージョンの EOL は判定しません（apt / rpm もないため調べません）。
 
 ## 照合する対象
 
@@ -39,7 +90,7 @@ Python の仮想環境を調べるときは、その環境の Python で実行�
 |---|---|---|
 | ロックファイル: `package-lock.json` `yarn.lock` `pnpm-lock.yaml` `requirements*.txt`（`==` で固定したもののみ） `poetry.lock` `uv.lock` `Pipfile.lock` `go.mod` `composer.lock` `pom.xml` `build.gradle(.kts)` | GitHub Advisory のパッケージ名と影響バージョン範囲 | **該当** |
 | システム: `pip list` | 同上 | **該当** |
-| システム: apt（`dpkg-query`）・pip | CISA KEV / JVN の製品名と、パッケージ名が一致するか | **要確認**（バージョンは見ていない） |
+| システム: apt（`dpkg-query`）・rpm（`rpm -qa`）・pip | CISA KEV / JVN の製品名と、パッケージ名が一致するか | **要確認**（バージョンは見ていない） |
 
 `node_modules` `.venv` `vendor` `fixtures` などのディレクトリは探索しません。
 
@@ -50,7 +101,7 @@ Python の仮想環境を調べるときは、その環境の Python で実行�
 | OS | `/etc/os-release`（Ubuntu、Debian、RHEL、Rocky、Alma、Amazon Linux、Alpine など） |
 | 言語ランタイム | `python3` `node` `go` `php` `ruby` `java` のバージョン（Java はベンダーも判定） |
 | ライブラリ・フレームワーク | 上のロックファイルに加え、`composer.lock` `pom.xml` `build.gradle(.kts)`。Django、Spring Boot、React、Angular、Vue、Laravel など |
-| ミドルウェア | apt のパッケージ（PostgreSQL、MySQL、nginx、Redis など） |
+| ミドルウェア | apt・rpm のパッケージ（PostgreSQL、MySQL、MariaDB、nginx、httpd、Redis など） |
 | コンテナ | `Dockerfile` の `FROM`、`docker-compose.yml` の `image:`（例: `node:16-alpine` → Node.js 16） |
 
 | 判定 | 意味 |
@@ -69,7 +120,7 @@ Python の仮想環境を調べるときは、その環境の Python で実行�
 - バージョン比較は semver / PEP 440 / Go の一般的な形式に合わせた近似です。
 - EOL を判定できるのは endoflife.date に載っている製品（約490）だけです。EOL を宣言していない小さなライブラリは判定できません（非推奨にされていれば OSV-Scanner が報告します）。
 - タグのない（`latest`）コンテナイメージや、`${VAR}` を使った指定は判定しません。
-- apt のパッケージは、ディストリビューションが修正を古いバージョンに取り込む（バックポートする）ことがあります。「要確認」の項目は、Ubuntu CVE Tracker などで確認してください。
+- apt / rpm のパッケージは、ディストリビューションが修正を古いバージョンに取り込む（バックポートする）ことがあります。「要確認」の項目は、Ubuntu CVE Tracker や Red Hat の CVE データベースなどで確認してください。
 
 ## テスト
 

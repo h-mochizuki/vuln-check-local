@@ -139,6 +139,9 @@ class EolTest(unittest.TestCase):
         self.assertTrue(r(["python3 --version（/usr/bin/python3）", "apt"]).os_provided)
         self.assertFalse(r(["apt", "/srv/app/Dockerfile"]).os_provided)  # アプリ側でも使っていれば対象
         self.assertFalse(r(["node --version（/home/u/.nvm/versions/node/v16/bin/node）"]).os_provided)
+        self.assertTrue(r(["rpm"]).os_provided)
+        self.assertEqual(len(v.os_notes("rpm")), 2)  # OS のパッケージ＋AppStream の注意
+        self.assertEqual(v.os_notes("/srv/app/pom.xml"), [])
 
     def test_upstream_version(self):
         self.assertEqual(v.upstream_version("1:2.3.4-1ubuntu1"), "2.3.4")

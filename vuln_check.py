@@ -301,6 +301,13 @@ def scan_system() -> tuple[list[Pkg], list[str]]:
                if st.startswith("ii")]
         pkgs += apt
         sources.append(f"apt（{len(apt)}件）")
+    if shutil.which("rpm"):
+        out = run(["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}\n"])
+        rpm = [Pkg("rpm", n, v, "rpm") for n, v in (l.split("\t") for l in out.splitlines() if l.count("\t") == 1)
+               if n != "gpg-pubkey"]
+        if rpm:  # Debian 系に rpm コマンドだけ入っている場合は空なので出さない
+            pkgs += rpm
+            sources.append(f"rpm（{len(rpm)}件）")
     # 実行中の Python（仮想環境内で実行すればその環境）を優先する
     for py in [sys.executable] + [shutil.which(n) for n in ("python3", "python")]:
         if py:
@@ -398,7 +405,7 @@ def norm_sys_pkg(name: str) -> set[str]:
 def match_products(items: list[dict], pkgs: list[Pkg]) -> list[Hit]:
     sys_index: dict[str, list[Pkg]] = {}
     for p in pkgs:
-        if p.ecosystem in ("apt", "pip"):
+        if p.ecosystem in ("apt", "rpm", "pip"):
             for c in norm_sys_pkg(p.name):
                 sys_index.setdefault(c, []).append(p)
     hits, seen = [], set()
@@ -570,8 +577,15 @@ class EolResult:
         return all(is_os_source(w) for w in self.where)
 
 
+def os_notes(where: str) -> list[str]:
+    notes = ["OS のパッケージ。修正はディストリビューションがバックポートすることがあるため、OS の EOL を優先して判断"] if is_os_source(where) else []
+    if where == "rpm":
+        notes.append("RHEL の AppStream のパッケージは OS より先にサポートが終わることがあるため、Red Hat の Application Streams Life Cycle も確認")
+    return notes
+
+
 def is_os_source(where: str) -> bool:
-    return where == "apt" or where.split("（")[-1].startswith("/usr/bin/")
+    return where in ("apt", "rpm") or where.split("（")[-1].startswith("/usr/bin/")
 
 
 STATUS_LABEL = {"eol": "🔴 EOL 済み", "soon": "🟠 まもなく EOL", "outdated": "🟡 サポート中だが古い", "ok": "✅ 問題なし"}
@@ -629,6 +643,9 @@ def detect_runtimes() -> list[tuple[str, str, str]]:
             if version.startswith("1."):  # 1.8.0 → 8
                 version = version.split(".")[1]
         found.append((product, version, f"{' '.join(cmd)}（{exe}）"))
+    if not any(f[0] == "python" for f in found):
+        # Windows の python3 は Microsoft Store を開くだけのことが多いので、実行中の Python を使う
+        found.append(("python", ".".join(map(str, sys.version_info[:3])), f"実行中の Python（{sys.executable}）"))
     return found
 
 
@@ -639,6 +656,12 @@ def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> t
         for alias in p.get("aliases") or []:
             by_name.setdefault(alias, p)
     purl_index, maven_groups = build_purl_index(products)
+    # rpm は名前空間（redhat / centos / fedora / amzn など）を問わずパッケージ名で引く
+    rpm_index: dict[str, dict] = {}
+    for purl, prod in purl_index.items():
+        parts = purl.split("/")
+        if purl.startswith("pkg:rpm/") and len(parts) == 3 and "?" not in parts[1]:
+            rpm_index.setdefault(parts[2], prod)
 
     targets: list[tuple[dict, str, str]] = []  # (製品, バージョン, 検出元)
     for name, ver, where in (detect_os() + detect_runtimes()) if include_system else []:
@@ -649,6 +672,9 @@ def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> t
         if p.ecosystem == "apt":
             prod = purl_index.get(f"pkg:deb/ubuntu/{p.name}") or purl_index.get(f"pkg:deb/debian/{p.name}")
             ver = upstream_version(p.version)
+        elif p.ecosystem == "rpm":
+            prod = rpm_index.get(p.name)
+            ver = p.version  # rpm の VERSION は上流のバージョン（RELEASE は含めていない）
         else:
             purl = pkg_purl(p)
             prod = purl_index.get(purl) if purl else None
@@ -671,16 +697,16 @@ def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> t
             r = grouped[key]
             if where not in r.where:
                 r.where.append(where)
-                if is_os_source(where) and "OS のパッケージ" not in r.note:
-                    r.note = "、".join(x for x in (r.note, "OS のパッケージ。修正はディストリビューションがバックポートすることがあるため、OS の EOL を優先して判断") if x)
+                for extra in os_notes(where):
+                    if extra not in r.note:
+                        r.note = "、".join(x for x in (r.note, extra) if x)
             continue
         notes = []
         if rel.get("isEoas") and status not in ("eol",):
             notes.append("通常サポートは終了（セキュリティ修正のみ）")
         if rel.get("isLts"):
             notes.append("LTS")
-        if is_os_source(where):
-            notes.append("OS のパッケージ。修正はディストリビューションがバックポートすることがあるため、OS の EOL を優先して判断")
+        notes += os_notes(where)
         if rel.get("eoesFrom") and status == "eol" and not rel.get("isEoes"):
             notes.append(f"延長サポート（多くは有償）は {rel['eoesFrom']} まで")
         grouped[key] = EolResult(prod["name"], prod.get("label", prod["name"]), ver, rel["name"], status,
@@ -725,11 +751,15 @@ def fmt_hit(h: Hit) -> str:
 
 
 def main() -> int:
+    # Windows で出力をファイルやパイプに渡すと cp932 になり、絵文字で止まるため、表せない文字は ? に置き換える
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and (stream.encoding or "").lower().replace("-", "") != "utf8":
+            stream.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description="脆弱性の日次まとめとローカル環境を照合します（環境情報は送信しません）")
     ap.add_argument("paths", nargs="*", default=["."], help="ロックファイルを探すディレクトリ（既定: カレント）")
     ap.add_argument("--days", type=int, default=7, help="何日分のまとめと照合するか（既定: 7）")
     ap.add_argument("--data-dir", type=Path, help="データを取得せず、このディレクトリの YYYY-MM-DD.json を使う")
-    ap.add_argument("--no-system", action="store_true", help="OS・ランタイム・apt / pip のインストール済みパッケージを調べない")
+    ap.add_argument("--no-system", action="store_true", help="OS・ランタイム・apt / rpm / pip のインストール済みパッケージを調べない")
     ap.add_argument("--no-osv", action="store_true", help="OSV-Scanner があっても実行しない")
     ap.add_argument("--claude", action="store_true", help="製品名の候補をローカルの claude で絞り込む")
     ap.add_argument("--no-eol", action="store_true", help="EOL（サポート終了）の判定を行わない")
