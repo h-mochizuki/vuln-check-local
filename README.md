@@ -102,7 +102,7 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 |---|---|
 | OS | `/etc/os-release`（Ubuntu、Debian、RHEL、Rocky、Alma、Amazon Linux、Alpine など） |
 | 言語ランタイム（PATH 上） | `python3` `node` `go` `php` `ruby` `java` のバージョン（Java はベンダーも判定） |
-| 言語ランタイム（プロジェクトの指定） | `.nvmrc` `.node-version` `package.json` の `engines.node`、`.python-version` `pyproject.toml` の `requires-python`、`go.mod` の `go` / `toolchain`、`pom.xml` の `maven.compiler.release` / `java.version` など、`build.gradle(.kts)` の toolchain / `sourceCompatibility`、`.ruby-version` `.java-version`、`.tool-versions`（asdf / mise） |
+| 言語ランタイム（プロジェクトの指定） | `.nvmrc` `.node-version` `package.json` の `engines.node`、`.python-version` `pyproject.toml` の `requires-python`、`go.mod` の `go` / `toolchain`、`pom.xml` の `maven.compiler.release` / `java.version` など、`build.gradle(.kts)` の toolchain / `sourceCompatibility` と gradle-node-plugin の `node { version = ... }`、`.ruby-version` `.java-version`、`.tool-versions`（asdf / mise） |
 | ライブラリ・フレームワーク | 上のロックファイルに加え、`composer.lock` `pom.xml` `build.gradle(.kts)`。Django、Spring Boot、React、Angular、Vue、Laravel など |
 | ミドルウェア | apt・rpm のパッケージ（PostgreSQL、MySQL、MariaDB、nginx、httpd、Redis など） |
 | コンテナ | `Dockerfile` の `FROM`、`docker-compose.yml` の `image:`（例: `node:16-alpine` → Node.js 16） |
@@ -118,6 +118,7 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 - `>=3.9` や `^18` のような範囲指定は、下限のバージョンで判定します。範囲指定の下限は互換性の宣言であることが多いため、「EOL 済み」でも終了コードには含めません。
 - `21` や `node:16-alpine` のように系列までしか指定していないものは、パッチ版の新旧は判定しません（EOL かどうかだけを見ます）。
 - Java のバージョン指定はベンダーがわからないため、Eclipse Temurin の期限で判定します。
+- gradle-node-plugin（`com.github.node-gradle.node`）で `download = true` にしている場合、Gradle は `node { version = ... }` の Node.js をダウンロードして npm を動かします。PATH に `node` がない環境でも、この指定で実際に使われる Node.js を判定できます。
 - EOL データ（約3MB）は1日1回取得し、`~/.cache/vuln-check-local/` に保存します。取得できないときは古いキャッシュを使います。
 - OSV-Scanner には `--x-flag-deprecated-packages` を付けて実行し、パッケージ管理側で非推奨にされたバージョンも報告します。
 
