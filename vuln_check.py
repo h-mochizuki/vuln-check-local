@@ -211,6 +211,12 @@ def parse_gradle(path: Path) -> list[Pkg]:
     return out
 
 
+def parse_gradle_lockfile(path: Path) -> list[Pkg]:
+    """gradle.lockfile の "group:artifact:version=configurations" 形式を読む。"""
+    return [Pkg("maven", f"{g}:{a}", v, str(path))
+            for g, a, v in re.findall(r"^([\w.\-]+):([\w.\-]+):([^=\s]+)=", path.read_text(encoding="utf-8"), re.M)]
+
+
 def _docker_pkg(ref: str, path: Path) -> Pkg | None:
     ref = ref.split("@")[0]
     if "$" in ref or ":" not in ref.rsplit("/", 1)[-1]:
@@ -249,6 +255,7 @@ LOCKFILES = {
     "pom.xml": parse_pom,
     "build.gradle": parse_gradle,
     "build.gradle.kts": parse_gradle,
+    "gradle.lockfile": parse_gradle_lockfile,
     "package-lock.json": parse_package_lock,
     "npm-shrinkwrap.json": parse_package_lock,
     "yarn.lock": parse_yarn_lock,
@@ -260,7 +267,8 @@ LOCKFILES = {
 }
 
 
-def scan_lockfiles(roots: list[Path]) -> tuple[list[Pkg], list[str]]:
+def scan_lockfiles(roots: list[Path]) -> tuple[list[Pkg], list[tuple[Path, int]]]:
+    """ロックファイルなどを探して解析する。(パッケージ一覧, [(ファイル, 件数)]) を返す。"""
     pkgs, files = [], []
     for root in roots:
         for dirpath, dirnames, filenames in os.walk(root):
@@ -282,7 +290,7 @@ def scan_lockfiles(roots: list[Path]) -> tuple[list[Pkg], list[str]]:
                     print(f"[warn] {path} を解析できませんでした: {e}", file=sys.stderr)
                     continue
                 pkgs += found
-                files.append(f"{path}（{len(found)}件）")
+                files.append((path, len(found)))
     return pkgs, files
 
 
@@ -448,26 +456,48 @@ def in_venv() -> bool:
     return sys.prefix != sys.base_prefix
 
 
-def run_osv(roots: list[Path]) -> list[tuple[str, str]] | None:
-    """OSV-Scanner を実行し、(見出し, 出力) の一覧を返す。未インストールなら None。"""
+# OSV-Scanner に渡せるファイル（-L "<形式>:<パス>" で渡す）
+OSV_PARSE_AS = {"package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock",
+                "uv.lock", "Pipfile.lock", "go.mod", "composer.lock", "pom.xml", "gradle.lockfile"}
+
+
+def osv_lockfile_args(paths: list[Path]) -> list[str]:
+    """形式を必ず先頭に付ける。Windows の C:\\... がドライブ名のコロンで誤解されないようにするため。"""
+    args = []
+    for path in paths:
+        if path.name in OSV_PARSE_AS:
+            args += ["-L", f"{path.name}:{path}"]
+        elif re.match(r"^requirements.*\.txt$", path.name):
+            args += ["-L", f"requirements.txt:{path}"]
+    return args
+
+
+def run_osv(lock_paths: list[Path]) -> list[tuple[str, str]] | None:
+    """OSV-Scanner を実行し、(見出し, 出力) の一覧を返す。未インストールなら None。
+
+    ディレクトリを再帰的に探させるのではなく、このスクリプトが見つけたファイルを1つずつ渡す
+    （除外の指定が不要になり、Windows でも同じように動く）。
+    """
     if not shutil.which("osv-scanner"):
         return None
     # --x-flag-deprecated-packages: パッケージ管理側で非推奨にされたバージョンも報告する
     base = ["osv-scanner", "scan", "source", "--verbosity", "error", "--x-flag-deprecated-packages"]
     outs = []
-    for r in roots:
-        cmd = base + ["-r"]
-        for d in sorted(SKIP_DIRS):  # 独自スキャンと同じディレクトリを除外する
-            cmd += ["--x-exclude", f"g:**/{d}"]  # ディレクトリ名だけの指定は深い階層に効かない
-        res = subprocess.run(cmd + [str(r)], capture_output=True, text=True, timeout=900)
-        outs.append((f"ロックファイル（{r}）", res.stdout.strip() or res.stderr.strip()))
+    args = osv_lockfile_args(lock_paths)
+    if args:
+        res = subprocess.run(base + args, capture_output=True, text=True, timeout=900)
+        outs.append((f"ロックファイル（{len(args) // 2}個）", res.stdout.strip() or res.stderr.strip()))
+    else:
+        outs.append(("ロックファイル", "OSV-Scanner で調べられるロックファイルはありませんでした"
+                     "（build.gradle や Dockerfile は対象外。Gradle は gradle.lockfile があれば調べられます）"))
     if in_venv():
         # requirements.txt の下限指定ではなく、実際にインストールされているバージョンで照合する
         freeze = run([sys.executable, "-m", "pip", "freeze", "--all", "--disable-pip-version-check"])
         if freeze.strip():
             with tempfile.TemporaryDirectory() as d:
-                Path(d, "requirements.txt").write_text(freeze, encoding="utf-8")
-                res = subprocess.run(base + [d], capture_output=True, text=True, timeout=900)
+                req = Path(d, "requirements.txt")
+                req.write_text(freeze, encoding="utf-8")
+                res = subprocess.run(base + ["-L", f"requirements.txt:{req}"], capture_output=True, text=True, timeout=900)
             outs.append((f"実行中の仮想環境（{sys.prefix}）", res.stdout.strip() or res.stderr.strip()))
     return outs
 
@@ -798,7 +828,7 @@ def main() -> int:
         return 1 if needs_action else 0
 
     print(f"照合対象: 直近{args.days}日分のまとめ（{len(items)}件）")
-    print(f"ロックファイル: {len(lock_files)}個" + ("".join(f"\n  - {f}" for f in lock_files) if lock_files else ""))
+    print(f"ロックファイル: {len(lock_files)}個" + "".join(f"\n  - {f}（{n}件）" for f, n in lock_files))
     if sys_sources:
         print("システム: " + "、".join(sys_sources))
     print()
@@ -826,7 +856,7 @@ def main() -> int:
                 print(fmt_eol(r))
 
     if not args.no_osv:
-        osv = run_osv(roots)
+        osv = run_osv([f for f, _ in lock_files])
         print()
         if osv is None:
             print("※ OSV-Scanner をインストールすると、既知の脆弱性すべてと照合できます: https://google.github.io/osv-scanner/")

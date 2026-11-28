@@ -80,6 +80,8 @@ py -X utf8 vuln_check.py C:\work\project
 C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 ```
 
+- winget でインストールした直後は、**PowerShell を開き直してから**実行してください（開いたままの PowerShell には PATH が反映されず、`py` が見つからないことがあります）。
+- `py` がない環境（Microsoft Store 版の Python など）では、`py` の代わりに `python` を使ってください。
 - `-X utf8` を付けると、結果の絵文字（🔴 など）も正しく表示・保存できます。付けない場合、表示できない文字は `?` になります。
 - PowerShell のパイプ（`irm ... | py -`）で直接実行すると文字化けすることがあるため、ダウンロードしてから実行してください。
 - Windows 自体のバージョンの EOL は判定しません（apt / rpm もないため調べません）。
