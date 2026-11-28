@@ -113,6 +113,22 @@ class ParserTest(unittest.TestCase):
             self.assertEqual([(p.name, p.version) for p in v.parse_gradle_lockfile(f)],
                              [("org.springframework.boot:spring-boot", "2.7.18")])
 
+    def test_runtime_declarations(self):
+        pkgs, _ = v.scan_lockfiles([ROOT / "tests" / "fixtures" / "runtime"])
+        got = {(p.name, p.version, "範囲指定の下限" in p.where) for p in pkgs if p.ecosystem == "runtime"}
+        self.assertEqual(got, {
+            ("node", "16.20.2", False),           # .nvmrc（lts/hydrogen は無視）
+            ("node", "18.0.0", True),             # package.json engines（範囲指定）
+            ("python", "3.8.18", False),          # .python-version
+            ("python", "3.9", True),              # pyproject.toml requires-python
+            ("go", "1.21.5", False),              # go.mod の toolchain を優先
+            ("nodejs", "20.10.0", False),         # .tool-versions
+            ("eclipse-temurin", "11.0.21", False),
+            ("ruby", "2.7.8", False),             # terraform は対象外
+            ("java", "8", False),                 # pom.xml の 1.8 → 8
+            ("java", "21", False),                # build.gradle.kts
+        })
+
     def test_docker_ref(self):
         self.assertEqual(v._docker_pkg("docker.io/library/python:3.11", Path("x")).name, "library/python")
         self.assertEqual(v._docker_pkg("bitnami/laravel:10.1", Path("x")).name, "bitnami/laravel")
@@ -156,6 +172,16 @@ class EolTest(unittest.TestCase):
         self.assertTrue(r(["rpm"]).os_provided)
         self.assertEqual(len(v.os_notes("rpm")), 2)  # OS のパッケージ＋AppStream の注意
         self.assertEqual(v.os_notes("/srv/app/pom.xml"), [])
+
+    def test_cycle_only_version_is_not_outdated(self):
+        p = product("java", [release("21", eol="2099-01-01", latest="21.0.13")])
+        self.assertEqual(v.judge(p, "21", 180)[0], "ok")
+        self.assertEqual(v.judge(p, "21.0.1", 180)[0], "outdated")
+
+    def test_range_only_is_exit_exempt(self):
+        r = lambda where: v.EolResult("python", "Python", "3.9", "3.9", "eol", None, None, "", where)
+        self.assertTrue(r(["/a/pyproject.toml（requires-python: >=3.9、範囲指定の下限で判定）"]).exit_exempt)
+        self.assertEqual(r(["/a/.python-version（.python-version: 3.9）"]).exit_exempt, "")
 
     def test_upstream_version(self):
         self.assertEqual(v.upstream_version("1:2.3.4-1ubuntu1"), "2.3.4")

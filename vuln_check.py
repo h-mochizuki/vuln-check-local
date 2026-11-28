@@ -168,10 +168,90 @@ def parse_pipfile_lock(path: Path) -> list[Pkg]:
     return out
 
 
-def parse_go_mod(path: Path) -> list[Pkg]:
+# ---- プロジェクトが前提にしているランタイムのバージョン（.nvmrc、engines、go.mod の go など）
+
+# 宣言に使われる名前 → endoflife.date の製品名
+RUNTIME_PRODUCT = {"node": "nodejs", "nodejs": "nodejs", "python": "python", "go": "go", "golang": "go",
+                   "ruby": "ruby", "php": "php", "java": "eclipse-temurin"}
+JAVA_DIST = {"temurin": "eclipse-temurin", "adoptopenjdk": "eclipse-temurin", "corretto": "amazon-corretto",
+             "zulu": "azul-zulu", "oracle": "oracle-jdk", "microsoft": "microsoft-build-of-openjdk"}
+
+
+def runtime_decl(runtime: str, spec: str, path: Path, field: str) -> Pkg | None:
+    """宣言からバージョンを取り出す。範囲指定（>=16、^18、16.x など）は下限で判定し、検出元に明記する。"""
+    spec = spec.strip()
+    m = re.search(r"\d+(?:\.\d+)*", spec)
+    if not m:
+        return None  # lts/hydrogen、latest など
+    version = m.group(0)
+    rest = spec[:m.start()] + spec[m.end():]
+    is_range = bool(re.search(r"[<>^~*|]|\.x\b|\s-\s", rest))
+    if runtime in ("java", "eclipse-temurin") or runtime in JAVA_DIST.values():
+        if version.startswith("1."):  # 1.8 → 8
+            version = version.split(".")[1]
+    detail = f"{field}: {spec}" + ("、範囲指定の下限で判定" if is_range else "")
+    if RUNTIME_PRODUCT.get(runtime) == "eclipse-temurin":
+        detail += "、Java の期限はベンダーで異なるため Eclipse Temurin を基準に判定"
+    return Pkg("runtime", runtime, version, f"{path}（{detail}）")
+
+
+def _decls(*items: Pkg | None) -> list[Pkg]:
+    return [x for x in items if x]
+
+
+def _first_line(path: Path) -> str:
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.split("#", 1)[0].strip()
+        if line:
+            return line
+    return ""
+
+
+def parse_version_file(runtime: str):
+    """.nvmrc / .node-version / .python-version / .ruby-version / .java-version 用。"""
+    def parser(path: Path) -> list[Pkg]:
+        return _decls(runtime_decl(runtime, _first_line(path), path, path.name))
+    return parser
+
+
+def parse_package_json(path: Path) -> list[Pkg]:
+    node = ((json.loads(path.read_text(encoding="utf-8")).get("engines") or {}).get("node"))
+    return _decls(runtime_decl("node", node, path, "engines.node")) if isinstance(node, str) else []
+
+
+def parse_pyproject(path: Path) -> list[Pkg]:
+    m = re.search(r"""^\s*requires-python\s*=\s*["']([^"']+)["']""", path.read_text(encoding="utf-8"), re.M)
+    return _decls(runtime_decl("python", m.group(1), path, "requires-python")) if m else []
+
+
+def parse_tool_versions(path: Path) -> list[Pkg]:
+    """asdf / mise の .tool-versions（例: "nodejs 18.17.0"、"java temurin-17.0.8+7"）。"""
     out = []
-    for m in re.finditer(r"^\s*(?:require\s+)?([a-zA-Z0-9.\-_]+\.[a-z]+/\S+)\s+(v\S+)", path.read_text(encoding="utf-8"), re.M):
+    for line in path.read_text(encoding="utf-8").splitlines():
+        parts = line.split("#", 1)[0].split()
+        if len(parts) < 2:
+            continue
+        tool, ver = parts[0].lower(), parts[1]
+        if tool == "java":
+            dist = ver.split("-", 1)[0].lower()
+            tool = JAVA_DIST.get(dist, "java")
+        if tool in RUNTIME_PRODUCT or tool in JAVA_DIST.values():
+            out += _decls(runtime_decl(tool, ver, path, f".tool-versions の {parts[0]}"))
+    return out
+
+
+def parse_go_mod(path: Path) -> list[Pkg]:
+    text = path.read_text(encoding="utf-8")
+    out = []
+    for m in re.finditer(r"^\s*(?:require\s+)?([a-zA-Z0-9.\-_]+\.[a-z]+/\S+)\s+(v\S+)", text, re.M):
         out.append(Pkg("go", m.group(1), m.group(2), str(path)))
+    # toolchain があれば実際に使うツールチェーン、なければ go ディレクティブ（最低バージョン）
+    tc = re.search(r"^toolchain\s+go(\S+)", text, re.M)
+    go = re.search(r"^go\s+(\d+\.\d+(?:\.\d+)?)", text, re.M)
+    if tc:
+        out += _decls(runtime_decl("go", tc.group(1), path, "toolchain"))
+    elif go:
+        out += _decls(runtime_decl("go", go.group(1), path, "go ディレクティブ"))
     return out
 
 
@@ -199,6 +279,10 @@ def parse_pom(path: Path) -> list[Pkg]:
             v = props.get(v[2:-1])
         if g and a and v and "$" not in v:
             out.append(Pkg("maven", f"{g}:{a}", v, str(path)))
+    for key in ("maven.compiler.release", "java.version", "maven.compiler.source", "maven.compiler.target"):
+        if props.get(key) and "$" not in props[key]:
+            out += _decls(runtime_decl("java", props[key], path, key))
+            break
     return out
 
 
@@ -208,6 +292,11 @@ def parse_gradle(path: Path) -> list[Pkg]:
            for g, a, v in re.findall(r"""['"]([\w.\-]+):([\w.\-]+):(\d[\w.\-]*)['"]""", text)]
     for v in re.findall(r"""id\s*\(?\s*['"]org\.springframework\.boot['"]\s*\)?\s*version\s*['"]([^'"]+)['"]""", text):
         out.append(Pkg("maven", "org.springframework.boot:spring-boot", v, str(path)))
+    java = (re.search(r"JavaLanguageVersion\.of\(\s*(\d+)\s*\)", text)
+            or re.search(r"jvmToolchain\(\s*(\d+)\s*\)", text)
+            or re.search(r"""sourceCompatibility\s*=\s*(?:JavaVersion\.VERSION_)?['"]?([\d._]+)""", text))
+    if java:
+        out += _decls(runtime_decl("java", java.group(1).replace("_", "."), path, "Java のバージョン指定"))
     return out
 
 
@@ -264,6 +353,14 @@ LOCKFILES = {
     "uv.lock": parse_toml_lock,
     "Pipfile.lock": parse_pipfile_lock,
     "go.mod": parse_go_mod,
+    "package.json": parse_package_json,
+    "pyproject.toml": parse_pyproject,
+    ".nvmrc": parse_version_file("node"),
+    ".node-version": parse_version_file("node"),
+    ".python-version": parse_version_file("python"),
+    ".ruby-version": parse_version_file("ruby"),
+    ".java-version": parse_version_file("java"),
+    ".tool-versions": parse_tool_versions,
 }
 
 
@@ -606,6 +703,20 @@ class EolResult:
         """検出元がすべて OS のパッケージ（apt や /usr/bin）なら True。修正はディストリビューションが提供する。"""
         return all(is_os_source(w) for w in self.where)
 
+    @property
+    def range_only(self) -> bool:
+        """検出元がすべて範囲指定（>=3.9 など）の下限なら True。互換性の宣言であることが多い。"""
+        return all("範囲指定の下限" in w for w in self.where)
+
+    @property
+    def exit_exempt(self) -> str:
+        """終了コードの対象外にする理由（対象なら空文字）。"""
+        if self.os_provided:
+            return "OS のパッケージのため終了コードの対象外"
+        if self.range_only:
+            return "範囲指定の下限のため終了コードの対象外"
+        return ""
+
 
 def os_notes(where: str) -> list[str]:
     notes = ["OS のパッケージ。修正はディストリビューションがバックポートすることがあるため、OS の EOL を優先して判断"] if is_os_source(where) else []
@@ -631,8 +742,11 @@ def judge(product: dict, version: str, warn_days: int) -> tuple[str, dict] | Non
         status = "eol"
     elif eol_from and date.fromisoformat(eol_from) <= date.today() + timedelta(days=warn_days):
         status = "soon"
-    elif rel.get("isEoas") or ((rel.get("latest") or {}).get("name")
-                               and parse_version(version) < parse_version(rel["latest"]["name"])):
+    elif rel.get("isEoas") or (
+            # "21" や "16-alpine" のように系列までしか指定していないものは、パッチ版の新旧を比べない
+            len(re.findall(r"\d+", version)) > len(rel["name"].split("."))
+            and (rel.get("latest") or {}).get("name")
+            and parse_version(version) < parse_version(rel["latest"]["name"])):
         status = "outdated"  # 通常サポート終了（セキュリティ修正のみ）も更新を計画すべきものとして扱う
     else:
         status = "ok"
@@ -702,6 +816,9 @@ def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> t
         if p.ecosystem == "apt":
             prod = purl_index.get(f"pkg:deb/ubuntu/{p.name}") or purl_index.get(f"pkg:deb/debian/{p.name}")
             ver = upstream_version(p.version)
+        elif p.ecosystem == "runtime":
+            prod = by_name.get(RUNTIME_PRODUCT.get(p.name, p.name))
+            ver = p.version
         elif p.ecosystem == "rpm":
             prod = rpm_index.get(p.name)
             ver = p.version  # rpm の VERSION は上流のバージョン（RELEASE は含めていない）
@@ -748,7 +865,7 @@ def check_eol(pkgs: list[Pkg], warn_days: int, include_system: bool = True) -> t
 def fmt_eol(r: EolResult) -> str:
     eol = f"EOL: {r.eol_date}" if r.eol_date else "EOL: 未定"
     latest = f" ／ 系列の最新: {r.latest}" if r.latest and r.latest != r.version else ""
-    mark = "（OS のパッケージのため終了コードの対象外）" if r.status == "eol" and r.os_provided else ""
+    mark = f"（{r.exit_exempt}）" if r.status == "eol" and r.exit_exempt else ""
     lines = [f"  {STATUS_LABEL[r.status]}{mark}  {r.label} {r.version}（系列 {r.cycle}） {eol}{latest}"]
     if r.note:
         lines.append(f"      備考: {r.note}")
@@ -815,20 +932,20 @@ def main() -> int:
         except Exception as e:  # EOL データが取れなくても脆弱性の照合結果は出す
             eol_error = f"{type(e).__name__}: {e}"
     # OS のパッケージの EOL は、OS のサポート期間中はディストリビューションが修正するため終了コードに含めない
-    needs_action = bool(confirmed) or any(r.status == "eol" and not r.os_provided for r in eol_results)
+    needs_action = bool(confirmed) or any(r.status == "eol" and not r.exit_exempt for r in eol_results)
 
     if args.json:
         print(json.dumps({
             "checked_items": len(items),
             "confirmed": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason, **h.extra} for h in confirmed],
             "candidates": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason} for h in candidates],
-            "eol": [{**vars(r), "os_provided": r.os_provided} for r in eol_results],
+            "eol": [{**vars(r), "os_provided": r.os_provided, "exit_exempt": r.exit_exempt} for r in eol_results],
             "eol_error": eol_error,
         }, ensure_ascii=False, indent=2))
         return 1 if needs_action else 0
 
     print(f"照合対象: 直近{args.days}日分のまとめ（{len(items)}件）")
-    print(f"ロックファイル: {len(lock_files)}個" + "".join(f"\n  - {f}（{n}件）" for f, n in lock_files))
+    print(f"解析したファイル: {len(lock_files)}個" + "".join(f"\n  - {f}（{n}件）" for f, n in lock_files))
     if sys_sources:
         print("システム: " + "、".join(sys_sources))
     print()
