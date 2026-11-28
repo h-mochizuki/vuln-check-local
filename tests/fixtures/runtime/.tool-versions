@@ -1,0 +1,4 @@
+nodejs 20.10.0
+java temurin-11.0.21+9
+ruby 2.7.8  # comment
+terraform 1.5.0

@@ -31,7 +31,7 @@ curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vu
 
 Python の仮想環境を調べるときは、その環境の Python で実行してください（例: `.venv/bin/python vuln_check.py .`）。`pip list` との照合がその環境で行われます。OSV-Scanner がある場合は、実際にインストールされているバージョン（`pip freeze`）での照合も行います。`requirements.txt` の `>=` などの範囲指定は下限の値で照合されるため、誤検知を含むことがあります。
 
-終了コードは、脆弱性の「該当」または「EOL 済み」が1件以上あれば `1`、なければ `0` です。ただし、OS のパッケージ（apt・rpm や `/usr/bin` のランタイム）の「EOL 済み」は、OS のサポート期間中はディストリビューションが修正を提供するため、表示はしますが終了コードには含めません。cron などで使えます。
+終了コードは、脆弱性の「該当」または「EOL 済み」が1件以上あれば `1`、なければ `0` です。ただし、OS のパッケージ（apt・rpm や `/usr/bin` のランタイム）と、範囲指定の下限で判定したものの「EOL 済み」は、表示はしますが終了コードには含めません。cron などで使えます。
 
 ## OS ごとの実行方法
 
@@ -101,7 +101,8 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 | 対象 | 調べるもの |
 |---|---|
 | OS | `/etc/os-release`（Ubuntu、Debian、RHEL、Rocky、Alma、Amazon Linux、Alpine など） |
-| 言語ランタイム | `python3` `node` `go` `php` `ruby` `java` のバージョン（Java はベンダーも判定） |
+| 言語ランタイム（PATH 上） | `python3` `node` `go` `php` `ruby` `java` のバージョン（Java はベンダーも判定） |
+| 言語ランタイム（プロジェクトの指定） | `.nvmrc` `.node-version` `package.json` の `engines.node`、`.python-version` `pyproject.toml` の `requires-python`、`go.mod` の `go` / `toolchain`、`pom.xml` の `maven.compiler.release` / `java.version` など、`build.gradle(.kts)` の toolchain / `sourceCompatibility`、`.ruby-version` `.java-version`、`.tool-versions`（asdf / mise） |
 | ライブラリ・フレームワーク | 上のロックファイルに加え、`composer.lock` `pom.xml` `build.gradle(.kts)`。Django、Spring Boot、React、Angular、Vue、Laravel など |
 | ミドルウェア | apt・rpm のパッケージ（PostgreSQL、MySQL、MariaDB、nginx、httpd、Redis など） |
 | コンテナ | `Dockerfile` の `FROM`、`docker-compose.yml` の `image:`（例: `node:16-alpine` → Node.js 16） |
@@ -113,6 +114,10 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 | 🟡 サポート中だが古い | 通常サポートが終了している（セキュリティ修正のみ）か、同じ系列に新しいバージョンがある |
 | ✅ 問題なし | |
 
+- PATH 上のランタイムと、プロジェクトの指定は別々に判定します。たとえば PATH 上は Node.js 22 でも、`.nvmrc` が 16 なら両方が出ます（同じバージョンなら1行にまとめます）。
+- `>=3.9` や `^18` のような範囲指定は、下限のバージョンで判定します。範囲指定の下限は互換性の宣言であることが多いため、「EOL 済み」でも終了コードには含めません。
+- `21` や `node:16-alpine` のように系列までしか指定していないものは、パッチ版の新旧は判定しません（EOL かどうかだけを見ます）。
+- Java のバージョン指定はベンダーがわからないため、Eclipse Temurin の期限で判定します。
 - EOL データ（約3MB）は1日1回取得し、`~/.cache/vuln-check-local/` に保存します。取得できないときは古いキャッシュを使います。
 - OSV-Scanner には `--x-flag-deprecated-packages` を付けて実行し、パッケージ管理側で非推奨にされたバージョンも報告します。
 
