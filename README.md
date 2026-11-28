@@ -31,7 +31,7 @@ curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vu
 
 Python の仮想環境を調べるときは、その環境の Python で実行してください（例: `.venv/bin/python vuln_check.py .`）。`pip list` との照合がその環境で行われます。OSV-Scanner がある場合は、実際にインストールされているバージョン（`pip freeze`）での照合も行います。`requirements.txt` の `>=` などの範囲指定は下限の値で照合されるため、誤検知を含むことがあります。
 
-終了コードは、脆弱性の「該当」または「EOL 済み」が1件以上あれば `1`、なければ `0` です。cron などで使えます。
+終了コードは、脆弱性の「該当」または「EOL 済み」が1件以上あれば `1`、なければ `0` です。ただし、OS のパッケージ（apt や `/usr/bin` のランタイム）の「EOL 済み」は、OS のサポート期間中はディストリビューションが修正を提供するため、表示はしますが終了コードには含めません。cron などで使えます。
 
 ## 照合する対象
 
