@@ -456,7 +456,19 @@ def fetch_data(days: int, data_dir: Path | None) -> list[dict]:
         for it in doc.get("items", []):
             it["_date"] = d
             items.setdefault(it["id"], it)
+        # まとめで「上限を超えた項目（要約なし）」として載せた分も照合する。要約がないので深刻度から優先度を付ける
+        for it in doc.get("overflow_items", []):
+            it["_date"] = d
+            it["_overflow"] = True
+            prio = OVERFLOW_PRIORITY.get(it.get("severity"), "低")
+            if it.get("source") == "kev" or (it.get("extra") or {}).get("kev"):
+                prio = "緊急" if prio == "緊急" else "高"  # 悪用確認済みは高以上
+            it.setdefault("summary", {"priority": prio})
+            items.setdefault(it["id"], it)
     return list(items.values())
+
+
+OVERFLOW_PRIORITY = {"critical": "緊急", "high": "高", "medium": "中"}
 
 
 # ---------------------------------------------------------------- matching
@@ -887,7 +899,7 @@ PRIO_ORDER = {"緊急": 0, "高": 1, "中": 2, "低": 3}
 def fmt_hit(h: Hit) -> str:
     s = h.item.get("summary", {})
     prio = s.get("priority", "-")
-    title = s.get("title_ja") or h.item["title"]
+    title = (s.get("title_ja") or h.item["title"]) + ("（まとめでは要約なし）" if h.item.get("_overflow") else "")
     lines = [
         f"  [{prio}] {h.item['id']}  {title}",
         f"      インストール済み: {h.pkg.ecosystem}:{h.pkg.name} {h.pkg.version}（{h.pkg.where}）",
