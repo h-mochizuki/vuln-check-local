@@ -59,6 +59,22 @@ class MatchTest(unittest.TestCase):
         hits = {(h.item["id"], h.pkg.name) for h in v.match_products(ITEMS, pkgs)}
         self.assertEqual(hits, {("JVNDB-ffmpeg", "ffmpeg")})
 
+    def test_overflow_items_are_matched(self):
+        over = ghsa("GHSA-over", "npm", "lodash", "< 4.17.22", "4.17.22")
+        del over["summary"]
+        over["severity"] = "high"
+        kev_over = {"id": "CVE-2026-1", "source": "kev", "title": "x", "products": [], "url": "u", "extra": {}}
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, f"{date.today().isoformat()}.json").write_text(
+                json.dumps({"items": [], "overflow_items": [over, kev_over]}), encoding="utf-8")
+            items = {i["id"]: i for i in v.fetch_data(1, Path(d))}
+        self.assertEqual(items["GHSA-over"]["summary"]["priority"], "高")
+        self.assertEqual(items["CVE-2026-1"]["summary"]["priority"], "高")  # KEV は深刻度がなくても高
+        pkgs, _ = v.scan_lockfiles([FIXTURE_APP])
+        hits = v.match_packages(list(items.values()), pkgs)
+        self.assertEqual([(h.item["id"], h.pkg.name) for h in hits], [("GHSA-over", "lodash")])
+        self.assertIn("（まとめでは要約なし）", v.fmt_hit(hits[0]))
+
     def test_fetch_from_data_dir(self):
         with tempfile.TemporaryDirectory() as d:
             Path(d, f"{date.today().isoformat()}.json").write_text(json.dumps({"items": ITEMS}), encoding="utf-8")

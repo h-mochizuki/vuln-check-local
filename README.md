@@ -31,6 +31,15 @@ curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vu
 
 Python の仮想環境を調べるときは、その環境の Python で実行してください（例: `.venv/bin/python vuln_check.py .`）。`pip list` との照合がその環境で行われます。OSV-Scanner がある場合は、実際にインストールされているバージョン（`pip freeze`）での照合も行います。`requirements.txt` の `>=` などの範囲指定は下限の値で照合されるため、誤検知を含むことがあります。
 
+### 結果の見方
+
+| 区分 | 内容 | 対応の目安 |
+|---|---|---|
+| ■ 該当 | まとめに載った脆弱性に、パッケージ名とバージョン範囲で該当した | 修正バージョンへ更新する |
+| ■ 要確認 | まとめの製品名と、インストール済みのパッケージ名が一致した（バージョンは未確認） | 製品とバージョンを確かめる（`--claude` で絞り込める） |
+| ■ EOL（サポート終了） | OS・ランタイム・フレームワーク・ミドルウェアのサポート状況 | 🔴・🟠 は更新を計画する |
+| ■ OSV-Scanner | 既知の脆弱性すべてとの照合（インストールされている場合） | 修正バージョンへ更新する |
+
 終了コードは、脆弱性の「該当」または「EOL 済み」が1件以上あれば `1`、なければ `0` です。ただし、OS のパッケージ（apt・rpm や `/usr/bin` のランタイム）と、範囲指定の下限で判定したものの「EOL 済み」は、表示はしますが終了コードには含めません。cron などで使えます。
 
 ## OS ごとの実行方法
@@ -42,13 +51,15 @@ Python 3.9 以上が必要です（`poetry.lock` / `uv.lock` の読み取りは 
 | Ubuntu / Debian | 標準の `python3` | すべて |
 | RHEL 9 系（Rocky、Alma を含む） | 標準の `python3`（3.9） | すべて |
 | RHEL 8 系 | `python3.11` などを追加で入れる（標準の `python3` は 3.6 のため動きません） | すべて |
-| Windows | python.org 版または winget 版の Python | ロックファイル、pip、言語ランタイム、コンテナ（OS 自体の EOL は判定しません） |
+| Windows | python.org 版または winget 版の Python | ロックファイル、pip、言語ランタイム（PATH 上とプロジェクトの指定）、コンテナ（OS 自体の EOL は判定しません） |
 
 ### Ubuntu / Debian
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py | python3 - ~/projects
 ```
+
+- OSV-Scanner を使う場合は、Homebrew があれば `brew install osv-scanner`、なければ [リリースページ](https://github.com/google/osv-scanner/releases)から `osv-scanner_linux_amd64` をダウンロードして PATH の通った場所に置いてください。
 
 ### RHEL
 
@@ -90,11 +101,13 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 
 | 対象 | 照合方法 | 結果の扱い |
 |---|---|---|
-| ロックファイル: `package-lock.json` `yarn.lock` `pnpm-lock.yaml` `requirements*.txt`（`==` で固定したもののみ） `poetry.lock` `uv.lock` `Pipfile.lock` `go.mod` `composer.lock` `pom.xml` `build.gradle(.kts)` | GitHub Advisory のパッケージ名と影響バージョン範囲 | **該当** |
+| ロックファイル: `package-lock.json` `npm-shrinkwrap.json` `yarn.lock` `pnpm-lock.yaml` `requirements*.txt`（`==` で固定したもののみ） `poetry.lock` `uv.lock` `Pipfile.lock` `go.mod` `composer.lock` `pom.xml` `build.gradle(.kts)` `gradle.lockfile` | GitHub Advisory のパッケージ名と影響バージョン範囲 | **該当** |
 | システム: `pip list` | 同上 | **該当** |
 | システム: apt（`dpkg-query`）・rpm（`rpm -qa`）・pip | CISA KEV / JVN の製品名と、パッケージ名が一致するか | **要確認**（バージョンは見ていない） |
 
-`node_modules` `.venv` `vendor` `fixtures` などのディレクトリは探索しません。
+`node_modules` `.venv` `vendor` `build` `dist` `fixtures` などのディレクトリは探索しません。結果の冒頭の「解析したファイル」に、読み取ったファイルと件数が出ます。
+
+OSV-Scanner には、見つけたファイルのうち OSV-Scanner が読めるもの（上の表から `build.gradle(.kts)` を除いたもの）を1つずつ渡します。`build.gradle` だけの Gradle プロジェクトは、`gradle.lockfile` を作ると OSV-Scanner でも調べられます。
 
 ## EOL の判定
 
@@ -103,7 +116,7 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 | OS | `/etc/os-release`（Ubuntu、Debian、RHEL、Rocky、Alma、Amazon Linux、Alpine など） |
 | 言語ランタイム（PATH 上） | `python3` `node` `go` `php` `ruby` `java` のバージョン（Java はベンダーも判定） |
 | 言語ランタイム（プロジェクトの指定） | `.nvmrc` `.node-version` `package.json` の `engines.node`、`.python-version` `pyproject.toml` の `requires-python`、`go.mod` の `go` / `toolchain`、`pom.xml` の `maven.compiler.release` / `java.version` など、`build.gradle(.kts)` の toolchain / `sourceCompatibility` と gradle-node-plugin の `node { version = ... }`、`.ruby-version` `.java-version`、`.tool-versions`（asdf / mise） |
-| ライブラリ・フレームワーク | 上のロックファイルに加え、`composer.lock` `pom.xml` `build.gradle(.kts)`。Django、Spring Boot、React、Angular、Vue、Laravel など |
+| ライブラリ・フレームワーク | 「照合する対象」のロックファイルから。Django、Spring Boot、React、Angular、Vue、Laravel、Express、NumPy など |
 | ミドルウェア | apt・rpm のパッケージ（PostgreSQL、MySQL、MariaDB、nginx、httpd、Redis など） |
 | コンテナ | `Dockerfile` の `FROM`、`docker-compose.yml` の `image:`（例: `node:16-alpine` → Node.js 16） |
 
@@ -124,7 +137,7 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 
 ## 制限事項
 
-- 照合できるのは、**まとめに載った脆弱性だけ**です。まとめは、直近の新着で、かつ JVN は CVSS 7.0 以上、GitHub Advisory は High 以上のものに絞られています。依存関係にある既知の脆弱性をすべて調べたい場合は、[OSV-Scanner](https://google.github.io/osv-scanner/) をインストールしてください。インストールされていれば、このスクリプトが一緒に実行します。
+- 「該当」「要確認」で照合できるのは、**まとめに載った脆弱性だけ**です。まとめは直近の新着で、JVN は CVSS 7.0 以上（JPCERT/CC 調整分は CVSS によらず）、GitHub Advisory は High 以上に絞られています。まとめで「上限を超えた項目（要約なし）」として載せたものも照合します（結果には「（まとめでは要約なし）」と付き、優先度は深刻度から決めます）。依存関係にある既知の脆弱性をすべて調べたい場合は、[OSV-Scanner](https://google.github.io/osv-scanner/) をインストールしてください。インストールされていれば、このスクリプトが一緒に実行します。
 - バージョン比較は semver / PEP 440 / Go の一般的な形式に合わせた近似です。
 - EOL を判定できるのは endoflife.date に載っている製品（約490）だけです。EOL を宣言していない小さなライブラリは判定できません（非推奨にされていれば OSV-Scanner が報告します）。
 - タグのない（`latest`）コンテナイメージや、`${VAR}` を使った指定は判定しません。
