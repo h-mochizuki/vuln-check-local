@@ -104,6 +104,9 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 | ロックファイル: `package-lock.json` `npm-shrinkwrap.json` `yarn.lock` `pnpm-lock.yaml` `requirements*.txt`（`==` で固定したもののみ） `poetry.lock` `uv.lock` `Pipfile.lock` `go.mod` `composer.lock` `pom.xml` `build.gradle(.kts)` `gradle.lockfile` | GitHub Advisory のパッケージ名と影響バージョン範囲 | **該当** |
 | システム: `pip list` | 同上 | **該当** |
 | システム: apt（`dpkg-query`）・rpm（`rpm -qa`）・pip | CISA KEV / JVN の製品名と、パッケージ名が一致するか | **要確認**（バージョンは見ていない） |
+| 　〃（要確認のうち apt・rpm のもの） | パッケージの変更履歴（apt は `/usr/share/doc/<名前>/changelog.Debian.gz`、rpm は `rpm -q --changelog`）に、その脆弱性のすべての CVE 番号が書かれているか。apt でパッケージ自体に変更履歴がない場合（`python3` など）は、依存先（`python3.12` など）の変更履歴も見る | **修正済み**（ディストリビューションが修正を取り込み済み） |
+
+製品名の照合では、別の製品の名前の一部として出てくる語は使いません。たとえば「MySQL Connector/Python」「Azure SDK for Python」「Python bindings」の `python` は Python 本体とは照合しません（`/` の後ろ、`for` の後ろ、`SDK` `bindings` `library` `module` `extension` `wrapper` `plugin` `add-on` の前の語）。
 
 `node_modules` `.venv` `vendor` `build` `dist` `fixtures` などのディレクトリは探索しません。結果の冒頭の「解析したファイル」に、読み取ったファイルと件数が出ます。
 
@@ -141,7 +144,7 @@ OSV-Scanner には、見つけたファイルのうち OSV-Scanner が読める�
 - バージョン比較は semver / PEP 440 / Go の一般的な形式に合わせた近似です。
 - EOL を判定できるのは endoflife.date に載っている製品（約490）だけです。EOL を宣言していない小さなライブラリは判定できません（非推奨にされていれば OSV-Scanner が報告します）。
 - タグのない（`latest`）コンテナイメージや、`${VAR}` を使った指定は判定しません。
-- apt / rpm のパッケージは、ディストリビューションが修正を古いバージョンに取り込む（バックポートする）ことがあります。「要確認」の項目は、Ubuntu CVE Tracker や Red Hat の CVE データベースなどで確認してください。
+- apt / rpm のパッケージは、ディストリビューションが修正を古いバージョンに取り込む（バックポートする）ことがあります。変更履歴に CVE 番号が書かれていれば「修正済み」に分けますが、書かれていない修正もあるため、残った「要確認」の項目は Ubuntu CVE Tracker や Red Hat の CVE データベースなどで確認してください。変更履歴はローカルのファイルだけを読み、通信はしません（ドキュメントを削った最小構成のイメージなど、変更履歴がない環境では判定しません）。
 
 ## テスト
 

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import re
@@ -505,9 +506,24 @@ def match_packages(items: list[dict], pkgs: list[Pkg]) -> list[Hit]:
     return hits
 
 
+# 別の製品の名前の一部として出てくる言語名などを見分ける。
+# 例: "MySQL Connector/Python" "Azure SDK for Python" "Python bindings" の python は Python 本体ではない
+_QUALIFIER_RES = [
+    re.compile(r"[a-z0-9+\-.]/([a-z0-9][a-z0-9+\-]*)"),
+    re.compile(r"\bfor\s+([a-z0-9][a-z0-9+\-]*)"),
+    re.compile(r"\b([a-z0-9][a-z0-9+\-]*)\s+(?:sdk|bindings?|library|module|extension|wrapper|plugin|add-on|addon)\b"),
+]
+
+
+def qualifier_words(product: str) -> set[str]:
+    p = product.lower()
+    return {m.group(1) for r in _QUALIFIER_RES for m in r.finditer(p)}
+
+
 def product_tokens(product: str) -> set[str]:
     words = re.findall(r"[a-z0-9][a-z0-9+\-]*", product.lower())
-    toks = {w for w in words if len(w) >= 4 and w not in STOPWORDS and not w.isdigit()}
+    qualifiers = qualifier_words(product)
+    toks = {w for w in words if len(w) >= 4 and w not in STOPWORDS and w not in qualifiers and not w.isdigit()}
     meaningful = [w for w in words if w not in STOPWORDS and not w.isdigit()]
     if len(meaningful) >= 2:
         toks.add("-".join(meaningful[-2:]))  # 例: "xen orchestra" → "xen-orchestra"
@@ -541,6 +557,75 @@ def match_products(items: list[dict], pkgs: list[Pkg]) -> list[Hit]:
                         seen.add(key)
                         hits.append(Hit(it, p, f"製品名「{prod}」と名前が一致", False))
     return hits
+
+
+def item_cves(item: dict) -> list[str]:
+    cves = item.get("cves") or []
+    if not cves and str(item.get("id", "")).startswith("CVE-"):
+        cves = [item["id"]]
+    return cves
+
+
+def os_changelog(p: Pkg) -> str:
+    """インストール済みの OS パッケージの変更履歴（ローカルのファイルだけを読み、通信はしない）。"""
+    if p.ecosystem == "apt":
+        for fn in ("changelog.Debian.gz", "changelog.Debian"):
+            path = Path("/usr/share/doc") / p.name / fn
+            if path.exists():
+                try:
+                    data = path.read_bytes()
+                    return (gzip.decompress(data) if fn.endswith(".gz") else data).decode("utf-8", "replace")
+                except (OSError, EOFError, gzip.BadGzipFile):
+                    return ""
+        return ""
+    if p.ecosystem == "rpm":
+        return run(["rpm", "-q", "--changelog", p.name])
+    return ""
+
+
+def apt_depends(name: str) -> list[str]:
+    out = run(["dpkg-query", "-W", "-f", "${Depends}", name])
+    return [re.split(r"[\s(:]", alt.strip())[0] for dep in out.split(",") for alt in dep.split("|") if alt.strip()]
+
+
+def split_backported(candidates: list[Hit], pkgs: list[Pkg], changelog=os_changelog,
+                     depends=apt_depends) -> tuple[list[Hit], list[Hit]]:
+    """要確認のうち、OS パッケージの変更履歴にすべての CVE の修正が書かれているものを分ける。
+
+    ディストリビューションはバージョン番号を上げずに修正を取り込む（バックポートする）ため、変更履歴で確かめる。
+    python3 のようにパッケージ自体に変更履歴がないものは、依存先（python3.12 など）の変更履歴も見る。
+    """
+    apt_by_name = {p.name: p for p in pkgs if p.ecosystem == "apt"}
+    texts: dict[tuple[str, str], str] = {}
+
+    def text(p: Pkg) -> str:
+        k = (p.ecosystem, p.name)
+        if k not in texts:
+            texts[k] = changelog(p)
+        return texts[k]
+
+    def fixed_in(p: Pkg, cves: list[str]) -> bool:
+        t = text(p)
+        return bool(t) and all(re.search(re.escape(c) + r"(?!\d)", t) for c in cves)
+
+    remaining, fixed = [], []
+    for h in candidates:
+        cves = item_cves(h.item)
+        note = None
+        if cves and h.pkg.ecosystem in ("apt", "rpm"):
+            if fixed_in(h.pkg, cves):
+                note = f"{h.pkg.name} の変更履歴に {', '.join(cves)} の修正が記載されています"
+            elif h.pkg.ecosystem == "apt":
+                for dep in depends(h.pkg.name):
+                    if dep in apt_by_name and fixed_in(apt_by_name[dep], cves):
+                        note = f"依存先 {dep} {apt_by_name[dep].version} の変更履歴に {', '.join(cves)} の修正が記載されています"
+                        break
+        if note:
+            h.extra["backport"] = note
+            fixed.append(h)
+        else:
+            remaining.append(h)
+    return remaining, fixed
 
 
 def claude_review(candidates: list[Hit]) -> str:
@@ -905,7 +990,9 @@ def fmt_hit(h: Hit) -> str:
         f"      インストール済み: {h.pkg.ecosystem}:{h.pkg.name} {h.pkg.version}（{h.pkg.where}）",
         f"      判定: {h.reason}",
     ]
-    if h.extra.get("patched"):
+    if h.extra.get("backport"):
+        lines.append(f"      修正済み: {h.extra['backport']}")
+    elif h.extra.get("patched"):
         lines.append(f"      修正バージョン: {h.extra['patched']}")
     elif s.get("action_ja"):
         lines.append(f"      対応: {s['action_ja']}")
@@ -936,10 +1023,11 @@ def main() -> int:
     sys_pkgs, sys_sources = ([], []) if args.no_system else scan_system()
 
     confirmed = match_packages(items, lock_pkgs + sys_pkgs)
-    candidates = match_products(items, sys_pkgs)
+    candidates, backported = split_backported(match_products(items, sys_pkgs), sys_pkgs)
     key = lambda h: (PRIO_ORDER.get(h.item.get("summary", {}).get("priority"), 9), h.item["id"])
     confirmed.sort(key=key)
     candidates.sort(key=key)
+    backported.sort(key=key)
 
     eol_results, eol_error = [], None
     if not args.no_eol:
@@ -955,6 +1043,8 @@ def main() -> int:
             "checked_items": len(items),
             "confirmed": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason, **h.extra} for h in confirmed],
             "candidates": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason} for h in candidates],
+            "backported": [{"id": h.item["id"], "package": vars(h.pkg), "reason": h.reason, "fixed": h.extra["backport"]}
+                           for h in backported],
             "eol": [{**vars(r), "os_provided": r.os_provided, "exit_exempt": r.exit_exempt} for r in eol_results],
             "eol_error": eol_error,
         }, ensure_ascii=False, indent=2))
@@ -976,6 +1066,11 @@ def main() -> int:
     if candidates and args.claude:
         print("\n■ Claude による絞り込み")
         print(claude_review(candidates))
+    if backported:
+        print()
+        print(f"■ 修正済み（製品名は一致したが、OS パッケージの変更履歴に修正の記載あり）: {len(backported)}件")
+        for h in backported:
+            print(fmt_hit(h))
 
     if not args.no_eol:
         print()

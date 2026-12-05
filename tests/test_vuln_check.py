@@ -59,6 +59,34 @@ class MatchTest(unittest.TestCase):
         hits = {(h.item["id"], h.pkg.name) for h in v.match_products(ITEMS, pkgs)}
         self.assertEqual(hits, {("JVNDB-ffmpeg", "ffmpeg")})
 
+    def test_products_ignore_qualifier_words(self):
+        items = [{"id": f"JVNDB-{i}", "source": "jvn", "title": "t", "products": [prod], "url": "u", "summary": {}}
+                 for i, prod in enumerate([
+                     "オラクル MySQL Connector/Python", "Azure SDK for Python", "Foo Python bindings",
+                     "Python Software Foundation Python"])]
+        pkgs = [v.Pkg("apt", "python3", "3.12.3", "apt")]
+        hits = {h.item["id"] for h in v.match_products(items, pkgs)}
+        self.assertEqual(hits, {"JVNDB-3"})
+
+    def test_split_backported(self):
+        item = {"id": "JVNDB-py", "source": "jvn", "title": "t", "products": [], "url": "u", "summary": {},
+                "cves": ["CVE-2026-6100"]}
+        multi = {**item, "id": "JVNDB-multi", "cves": ["CVE-2026-6100", "CVE-2026-9999"]}
+        kev = {"id": "CVE-2026-610", "source": "kev", "title": "t", "products": [], "url": "u", "summary": {}}
+        py3, py312, other = (v.Pkg("apt", n, "1", "apt") for n in ("python3", "python3.12", "file"))
+        logs = {"python3.12": "python3.12 (3.12.3-1ubuntu0.15)\n  - CVE-2026-6100\n"}
+        deps = {"python3": ["python3.12", "libpython3-stdlib"]}
+        hits = [v.Hit(item, py312, "r", False), v.Hit(item, py3, "r", False), v.Hit(multi, py312, "r", False),
+                v.Hit(kev, py312, "r", False), v.Hit(item, other, "r", False)]
+        remaining, fixed = v.split_backported(hits, [py3, py312, other],
+                                              changelog=lambda p: logs.get(p.name, ""),
+                                              depends=lambda n: deps.get(n, []))
+        self.assertEqual({(h.item["id"], h.pkg.name) for h in fixed}, {("JVNDB-py", "python3.12"), ("JVNDB-py", "python3")})
+        self.assertIn("依存先 python3.12", fixed[1].extra["backport"])
+        # CVE の一部だけが修正済み・番号の前方一致（CVE-2026-610 と CVE-2026-6100）・変更履歴なしは要確認のまま
+        self.assertEqual({(h.item["id"], h.pkg.name) for h in remaining},
+                         {("JVNDB-multi", "python3.12"), ("CVE-2026-610", "python3.12"), ("JVNDB-py", "file")})
+
     def test_overflow_items_are_matched(self):
         over = ghsa("GHSA-over", "npm", "lodash", "< 4.17.22", "4.17.22")
         del over["summary"]
