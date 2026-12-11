@@ -559,8 +559,16 @@ def match_packages(items: list[dict], pkgs: list[Pkg]) -> list[Hit]:
 _QUALIFIER_RES = [
     re.compile(r"[a-z0-9+\-.]/([a-z0-9][a-z0-9+\-]*)"),
     re.compile(r"\bfor\s+([a-z0-9][a-z0-9+\-]*)"),
-    re.compile(r"\b([a-z0-9][a-z0-9+\-]*)\s+(?:sdk|bindings?|library|module|extension|wrapper|plugin|add-on|addon)\b"),
+    re.compile(r"\b([a-z0-9][a-z0-9+\-]*)\s+(?:sdk|bindings?|library|module|extension|wrapper|plugin|add-on|addon"
+               r"|drivers?|connectors?|client|adapter)\b"),
 ]
+
+# 普通の英単語と同じ名前の OS パッケージ。別の製品名の一部（"Http File Server" "HiRDB/Run Time"）に出やすいため、
+# 製品名がその単語だけ（"GNU" を除く）のときにだけ一致とみなす
+GENERIC_NAMES = {
+    "file", "time", "info", "less", "make", "mount", "patch", "login", "eject", "init", "locales", "hostname",
+    "manpages", "screen", "tree", "which", "dialog", "finger", "units", "watch", "whois", "telnet", "netbase",
+}
 
 
 def qualifier_words(product: str) -> set[str]:
@@ -571,8 +579,10 @@ def qualifier_words(product: str) -> set[str]:
 def product_tokens(product: str) -> set[str]:
     words = re.findall(r"[a-z0-9][a-z0-9+\-]*", product.lower())
     qualifiers = qualifier_words(product)
-    toks = {w for w in words if len(w) >= 4 and w not in STOPWORDS and w not in qualifiers and not w.isdigit()}
     meaningful = [w for w in words if w not in STOPWORDS and not w.isdigit()]
+    alone = [w for w in meaningful if w != "gnu"]
+    toks = {w for w in words if len(w) >= 4 and w not in STOPWORDS and w not in qualifiers and not w.isdigit()
+            and (w not in GENERIC_NAMES or alone == [w])}
     if len(meaningful) >= 2:
         toks.add("-".join(meaningful[-2:]))  # 例: "xen orchestra" → "xen-orchestra"
     return toks

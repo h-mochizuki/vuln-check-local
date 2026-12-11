@@ -68,6 +68,15 @@ class MatchTest(unittest.TestCase):
         hits = {h.item["id"] for h in v.match_products(items, pkgs)}
         self.assertEqual(hits, {"JVNDB-3"})
 
+    def test_products_ignore_generic_words_and_drivers(self):
+        items = [{"id": f"JVNDB-{i}", "source": "jvn", "title": "t", "products": [prod], "url": "u", "summary": {}}
+                 for i, prod in enumerate([
+                     "Rejetto Http File Server", "日立 HiRDB/Run Time", "MongoDB Inc. Python Driver (PyMongo)",
+                     "file", "GNU time"])]
+        pkgs = [v.Pkg("apt", n, "1", "apt") for n in ("file", "time", "python3")]
+        hits = {(h.item["id"], h.pkg.name) for h in v.match_products(items, pkgs)}
+        self.assertEqual(hits, {("JVNDB-3", "file"), ("JVNDB-4", "time")})
+
     def test_split_backported(self):
         item = {"id": "JVNDB-py", "source": "jvn", "title": "t", "products": [], "url": "u", "summary": {},
                 "cves": ["CVE-2026-6100"]}
