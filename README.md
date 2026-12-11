@@ -106,7 +106,7 @@ C:\work\project\.venv\Scripts\python.exe -X utf8 vuln_check.py C:\work\project
 | システム: apt（`dpkg-query`）・rpm（`rpm -qa`）・pip | CISA KEV / JVN の製品名と、パッケージ名が一致するか | **要確認**（バージョンは見ていない） |
 | 　〃（要確認のうち apt・rpm のもの） | パッケージの変更履歴（apt は `/usr/share/doc/<名前>/changelog.Debian.gz`、rpm は `rpm -q --changelog`）に、その脆弱性のすべての CVE 番号が書かれているか。apt でパッケージ自体に変更履歴がない場合（`python3` など）は、依存先（`python3.12` など）の変更履歴も見る | **修正済み**（ディストリビューションが修正を取り込み済み） |
 
-製品名の照合では、別の製品の名前の一部として出てくる語は使いません。たとえば「MySQL Connector/Python」「Azure SDK for Python」「Python bindings」の `python` は Python 本体とは照合しません（`/` の後ろ、`for` の後ろ、`SDK` `bindings` `library` `module` `extension` `wrapper` `plugin` `add-on` の前の語）。
+製品名の照合では、別の製品の名前の一部として出てくる語は使いません。たとえば「MySQL Connector/Python」「Azure SDK for Python」「Python bindings」の `python` は Python 本体とは照合しません（`/` の後ろ、`for` の後ろ、`SDK` `bindings` `library` `module` `extension` `wrapper` `plugin` `add-on` `driver` `connector` `client` `adapter` の前の語）。また、`file` `time` `make` `patch` など普通の英単語と同じ名前の OS パッケージは、製品名がその単語だけ（「GNU」は除く）のときにだけ照合します（「Http File Server」「HiRDB/Run Time」では一致としません）。
 
 `node_modules` `.venv` `vendor` `build` `dist` `fixtures` などのディレクトリは探索しません。結果の冒頭の「解析したファイル」に、読み取ったファイルと件数が出ます。
 
