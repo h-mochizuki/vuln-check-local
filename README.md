@@ -11,9 +11,10 @@
 ## 使い方
 
 ```bash
-# 最新のリリースをダウンロードし、チェックサムを確かめる
-base=https://github.com/h-mochizuki/vuln-check-local/releases/latest/download
-curl -sSfL -O "$base/vuln_check.py" -O "$base/vuln_check.py.sha256"
+# 最新のリリースの版を調べ、その版のファイルをダウンロードしてチェックサムを確かめる
+repo=https://github.com/h-mochizuki/vuln-check-local
+tag=$(curl -sSfLI -o /dev/null -w '%{url_effective}' "$repo/releases/latest" | sed 's#.*/##')
+curl -sSfL -O "$repo/releases/download/$tag/vuln_check.py" -O "$repo/releases/download/$tag/vuln_check.py.sha256"
 sha256sum -c vuln_check.py.sha256
 
 # プロジェクトのディレクトリを指定して実行（既定: カレントディレクトリ、直近7日分）
@@ -24,8 +25,9 @@ Windows は [Windows（PowerShell）](#windowspowershell) を見てください�
 
 ### 配布と版
 
-- 配るのは、タグを打って作ったリリースの `vuln_check.py` だけです（main に push しただけのものは配られません）。上の `releases/latest/download/...` は、常に最新のリリースを指します。
-- 版を固定したい場合は、`releases/download/v1.0.0/vuln_check.py` のように版を指定してください。版の一覧は [Releases](https://github.com/h-mochizuki/vuln-check-local/releases) にあります。
+- 配るのは、タグを打って作ったリリースの `vuln_check.py` だけです（main に push しただけのものは配られません）。上の手順は、`releases/latest` から最新の版（例: `v1.1.0`）を調べ、2つのファイルをその版から取ります。README をリリースのたびに書き換える必要はありません。
+- `releases/latest/download/...` で2つのファイルを別々に取ると、リリースの直後（1〜2分ほど）は、片方だけが新しい版から取られてチェックサムが一致しないことがあります。そのため、版を先に1回だけ調べています。
+- 版を固定したい場合は、上の `tag=$(...)` の行を `tag=v1.1.0` のように書き換えてください。版の一覧は [Releases](https://github.com/h-mochizuki/vuln-check-local/releases) にあります。
 - `python3 vuln_check.py --version` で、手元の版を確かめられます（main から直接取ったものは `dev` と表示されます）。
 - `sha256sum -c` で分かるのは、ダウンロードが壊れたり途中で差し替えられたりしていないことまでです。このリポジトリの GitHub Actions で作られたものかどうかまで確かめるには、[GitHub CLI](https://cli.github.com/) で来歴（attestation）を確かめてください。
 
@@ -104,8 +106,10 @@ python3.11 vuln_check.py ~/projects
 winget install Python.Python.3.12
 winget install Google.OSVScanner
 
-# 最新のリリースをダウンロードし、チェックサムを確かめる
-$base = "https://github.com/h-mochizuki/vuln-check-local/releases/latest/download"
+# 最新のリリースの版を調べ、その版のファイルをダウンロードしてチェックサムを確かめる
+$repo = "https://github.com/h-mochizuki/vuln-check-local"
+$tag = (curl.exe -sSfLI -o NUL -w '%{url_effective}' "$repo/releases/latest").Split("/")[-1]
+$base = "$repo/releases/download/$tag"
 curl.exe -sSfL -O "$base/vuln_check.py" -O "$base/vuln_check.py.sha256"
 if ((Get-FileHash vuln_check.py).Hash -ne (Get-Content vuln_check.py.sha256).Split(" ")[0]) { throw "チェックサムが一致しません" }
 
