@@ -96,42 +96,41 @@ class MatchTest(unittest.TestCase):
         self.assertEqual({(h.item["id"], h.pkg.name) for h in remaining},
                          {("JVNDB-multi", "python3.12"), ("CVE-2026-610", "python3.12"), ("JVNDB-py", "file")})
 
-    def test_overflow_priority_follows_digest_floors(self):
-        base = {"source": "jvn", "title": "x", "products": [], "url": "u", "severity": "medium"}
-        cases = {
-            "epss-high": ({"epss": {"score": 0.2}}, "高"),
-            "epss-crit": ({"epss": {"score": 0.6}}, "緊急"),
-            "epss-low": ({"epss": {"score": 0.01}}, "中"),
-            "alert": ({"alerts": [{"source": "jpcert"}]}, "高"),
-            "ssvc-active": ({"ssvc": {"exploitation": "active"}}, "高"),
-            "ssvc-poc": ({"ssvc": {"exploitation": "poc"}}, "中"),
-        }
-        for name, (extra, want) in cases.items():
-            self.assertEqual(v.default_priority({**base, "id": name, "extra": extra}), want, name)
-
-    def test_epss_followup_raises_priority_of_same_cve(self):
-        entry = {"id": "JVNDB-1", "source": "jvn", "title": "x", "cves": ["CVE-2026-9"], "products": [],
-                 "url": "u", "summary": {"priority": "中"}}
-        follow = {"id": "EPSS:CVE-2026-9:d", "source": "epss", "title": "x", "cves": ["CVE-2026-9"], "products": [],
-                  "url": "u", "extra": {"priority_to": "緊急"}, "summary": {"priority": "緊急"}}
+    def load(self, items=(), overflow=()):
         with tempfile.TemporaryDirectory() as d:
             Path(d, f"{date.today().isoformat()}.json").write_text(
-                json.dumps({"items": [entry, follow]}), encoding="utf-8")
-            items = {i["id"]: i for i in v.fetch_data(1, Path(d))}
-        self.assertEqual(items["JVNDB-1"]["summary"]["priority"], "緊急")
-        self.assertTrue(items["JVNDB-1"]["_epss_raised"])
+                json.dumps({"items": list(items), "overflow_items": list(overflow)}), encoding="utf-8")
+            return {i["id"]: i for i in v.fetch_data(1, Path(d))}
+
+    def test_uses_priority_decided_by_digest(self):
+        base = {"source": "jvn", "title": "x", "products": [], "url": "u", "severity": "medium"}
+        items = self.load(
+            items=[{**base, "id": "A", "summary": {"priority": "中"}, "priority": "緊急", "epss_raised": True}],
+            overflow=[{**base, "id": "B", "priority": "高", "extra": {"kev": {"cve": "CVE-1"}}}])
+        self.assertEqual(items["A"]["summary"]["priority"], "緊急")
+        self.assertTrue(items["A"]["_epss_raised"])
+        self.assertEqual(items["B"]["summary"]["priority"], "高")
+        self.assertNotIn("_epss_raised", items["B"])
+
+    def test_old_data_without_priority(self):
+        base = {"source": "jvn", "title": "x", "products": [], "url": "u"}
+        items = self.load(items=[{**base, "id": "A", "severity": "high", "summary": {"priority": "中"}}],
+                          overflow=[{**base, "id": "B", "severity": "critical"}, {**base, "id": "C"}])
+        self.assertEqual([items[k]["summary"]["priority"] for k in "ABC"], ["中", "緊急", "低"])
 
     def test_overflow_items_are_matched(self):
         over = ghsa("GHSA-over", "npm", "lodash", "< 4.17.22", "4.17.22")
         del over["summary"]
         over["severity"] = "high"
-        kev_over = {"id": "CVE-2026-1", "source": "kev", "title": "x", "products": [], "url": "u", "extra": {}}
+        over["priority"] = "高"
+        kev_over = {"id": "CVE-2026-1", "source": "kev", "title": "x", "products": [], "url": "u", "extra": {},
+                    "priority": "高"}
         with tempfile.TemporaryDirectory() as d:
             Path(d, f"{date.today().isoformat()}.json").write_text(
                 json.dumps({"items": [], "overflow_items": [over, kev_over]}), encoding="utf-8")
             items = {i["id"]: i for i in v.fetch_data(1, Path(d))}
         self.assertEqual(items["GHSA-over"]["summary"]["priority"], "高")
-        self.assertEqual(items["CVE-2026-1"]["summary"]["priority"], "高")  # KEV は深刻度がなくても高
+        self.assertEqual(items["CVE-2026-1"]["summary"]["priority"], "高")  # まとめが決めた優先度
         pkgs, _ = v.scan_lockfiles([FIXTURE_APP])
         hits = v.match_packages(list(items.values()), pkgs)
         self.assertEqual([(h.item["id"], h.pkg.name) for h in hits], [("GHSA-over", "lodash")])
