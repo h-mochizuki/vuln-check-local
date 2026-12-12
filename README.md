@@ -33,6 +33,8 @@ Windows は [Windows（PowerShell）](#windowspowershell) を見てください�
   gh attestation verify vuln_check.py --repo h-mochizuki/vuln-check-local
   ```
 
+  `gh attestation` は gh 2.49.0 以上で使えます。Ubuntu の apt で入る gh（24.04 では 2.45.0）は古く、このコマンドがありません。その場合は来歴の確認は省き、チェックサムの確認だけで使ってかまいません。
+
 | オプション | 説明 |
 |---|---|
 | `--days N` | 直近 N 日分のまとめと照合する（既定: 7） |
