@@ -30,6 +30,10 @@ try:
 except ModuleNotFoundError:  # Python 3.10 以下では poetry.lock / uv.lock を読まない
     tomllib = None
 
+# リリースのワークフローがタグの版（例: 1.2.0）に書き換える。リポジトリの main から直接使うと "dev"
+__version__ = "dev"
+USER_AGENT = f"vuln-check-local/{__version__}"
+
 DATA_URL = os.environ.get(
     "VULN_DIGEST_DATA_URL",
     "https://raw.githubusercontent.com/h-mochizuki/vuln-digest-ja/main/data/{date}.json",
@@ -447,7 +451,7 @@ def fetch_data(days: int, data_dir: Path | None) -> list[dict]:
                     continue
                 doc = json.loads(p.read_text(encoding="utf-8"))
             else:
-                req = urllib.request.Request(DATA_URL.format(date=d), headers={"User-Agent": "vuln-check-local/1.0"})
+                req = urllib.request.Request(DATA_URL.format(date=d), headers={"User-Agent": USER_AGENT})
                 with urllib.request.urlopen(req, timeout=30) as res:
                     doc = json.loads(res.read())
         except urllib.error.HTTPError as e:
@@ -786,7 +790,7 @@ def load_eol_products(max_age_hours: int = 24) -> list[dict]:
     fresh = EOL_CACHE.exists() and time.time() - EOL_CACHE.stat().st_mtime < max_age_hours * 3600
     if not fresh:
         try:
-            req = urllib.request.Request(EOL_URL, headers={"User-Agent": "vuln-check-local/1.0"})
+            req = urllib.request.Request(EOL_URL, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=60) as res:
                 body = res.read()
             json.loads(body)  # 壊れたデータでキャッシュを上書きしない
@@ -1077,6 +1081,7 @@ def main() -> int:
     ap.add_argument("--no-eol", action="store_true", help="EOL（サポート終了）の判定を行わない")
     ap.add_argument("--eol-warn-days", type=int, default=180, help="「まもなく EOL」とみなす日数（既定: 180）")
     ap.add_argument("--json", action="store_true", help="結果を JSON で出力する")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args()
 
     roots = [Path(p).resolve() for p in args.paths]

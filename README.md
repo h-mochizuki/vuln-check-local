@@ -11,12 +11,27 @@
 ## 使い方
 
 ```bash
+# 最新のリリースをダウンロードし、チェックサムを確かめる
+base=https://github.com/h-mochizuki/vuln-check-local/releases/latest/download
+curl -sSfL -O "$base/vuln_check.py" -O "$base/vuln_check.py.sha256"
+sha256sum -c vuln_check.py.sha256
+
 # プロジェクトのディレクトリを指定して実行（既定: カレントディレクトリ、直近7日分）
 python3 vuln_check.py ~/projects
-
-# インストールせずに実行する場合
-curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py | python3 - ~/projects
 ```
+
+Windows は [Windows（PowerShell）](#windowspowershell) を見てください。
+
+### 配布と版
+
+- 配るのは、タグを打って作ったリリースの `vuln_check.py` だけです（main に push しただけのものは配られません）。上の `releases/latest/download/...` は、常に最新のリリースを指します。
+- 版を固定したい場合は、`releases/download/v1.0.0/vuln_check.py` のように版を指定してください。版の一覧は [Releases](https://github.com/h-mochizuki/vuln-check-local/releases) にあります。
+- `python3 vuln_check.py --version` で、手元の版を確かめられます（main から直接取ったものは `dev` と表示されます）。
+- `sha256sum -c` で分かるのは、ダウンロードが壊れたり途中で差し替えられたりしていないことまでです。このリポジトリの GitHub Actions で作られたものかどうかまで確かめるには、[GitHub CLI](https://cli.github.com/) で来歴（attestation）を確かめてください。
+
+  ```bash
+  gh attestation verify vuln_check.py --repo h-mochizuki/vuln-check-local
+  ```
 
 | オプション | 説明 |
 |---|---|
@@ -55,21 +70,25 @@ Python 3.9 以上が必要です（`poetry.lock` / `uv.lock` の読み取りは 
 
 ### Ubuntu / Debian
 
+[使い方](#使い方)の手順でダウンロードし、標準の `python3` で実行します。
+
 ```bash
-curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py | python3 - ~/projects
+python3 vuln_check.py ~/projects
 ```
 
 - OSV-Scanner を使う場合は、Homebrew があれば `brew install osv-scanner`、なければ [リリースページ](https://github.com/google/osv-scanner/releases)から `osv-scanner_linux_amd64` をダウンロードして PATH の通った場所に置いてください。
 
 ### RHEL
 
+[使い方](#使い方)の手順でダウンロードしてから実行します。
+
 ```bash
 # RHEL 9 系: 標準の python3 で動きます
-curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py | python3 - ~/projects
+python3 vuln_check.py ~/projects
 
 # RHEL 8 系: 標準の python3 は 3.6 なので、3.9 以上を入れて使います
 sudo dnf install -y python3.11
-curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py | python3.11 - ~/projects
+python3.11 vuln_check.py ~/projects
 ```
 
 - rpm でインストールしたパッケージ（httpd、nginx、MariaDB など）も、`rpm -qa` で調べます。
@@ -83,8 +102,12 @@ curl -sSL https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vu
 winget install Python.Python.3.12
 winget install Google.OSVScanner
 
-# スクリプトをダウンロードして実行する
-curl.exe -sSL -o vuln_check.py https://raw.githubusercontent.com/h-mochizuki/vuln-check-local/main/vuln_check.py
+# 最新のリリースをダウンロードし、チェックサムを確かめる
+$base = "https://github.com/h-mochizuki/vuln-check-local/releases/latest/download"
+curl.exe -sSfL -O "$base/vuln_check.py" -O "$base/vuln_check.py.sha256"
+if ((Get-FileHash vuln_check.py).Hash -ne (Get-Content vuln_check.py.sha256).Split(" ")[0]) { throw "チェックサムが一致しません" }
+
+# 実行する
 py -X utf8 vuln_check.py C:\work\project
 
 # 仮想環境を調べる場合は、その環境の Python で実行する
@@ -151,3 +174,22 @@ OSV-Scanner には、見つけたファイルのうち OSV-Scanner が読める�
 ```bash
 python3 -m unittest discover -s tests
 ```
+
+PR と main への push で、GitHub Actions がテストを実行します（Ubuntu 24.04 の Python 3.9、Ubuntu の Python 3.13、Windows の Python 3.12）。
+
+## リリース
+
+main にマージした commit に、`v1.2.3` の形のタグを打って push します。
+
+```bash
+git switch main && git pull
+git tag v1.2.3
+git push origin v1.2.3
+```
+
+GitHub Actions（`.github/workflows/release.yml`）が、テストを通したうえで次を行います。README を書き換える必要はありません。
+
+- `vuln_check.py` の `__version__` をタグの版に書き換えたものと、その SHA256（`vuln_check.py.sha256`）をリリースに添付する
+- 来歴（attestation）を付ける（`gh attestation verify` で確かめられる）
+
+ワークフローで使う Actions は commit SHA で固定しており、更新は Dependabot が毎週 PR にまとめて出します。
