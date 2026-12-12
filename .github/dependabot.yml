@@ -1,0 +1,19 @@
+# ワークフローで使う Actions は commit SHA で固定している。更新は Dependabot の PR で受け取る。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Tokyo
+    # 公開直後の版はすぐに取り込まない（乗っ取られたリリースが見つかって取り下げられるまでの猶予）
+    cooldown:
+      default-days: 7
+    # 毎週1つの PR にまとめる
+    groups:
+      actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: "actions"
