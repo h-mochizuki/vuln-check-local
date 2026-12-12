@@ -460,25 +460,34 @@ def fetch_data(days: int, data_dir: Path | None) -> list[dict]:
             raise
         for it in doc.get("items", []):
             it["_date"] = d
+            apply_priority(it)
             items.setdefault(it["id"], it)
-        # まとめで「上限を超えた項目（要約なし）」として載せた分も照合する。要約がないので、まとめと同じ基準
-        # （深刻度に、KEV・国内の注意喚起・SSVC の悪用確認・EPSS による下限を加える）で優先度を付ける
+        # まとめで「上限を超えた項目（要約なし）」として載せた分も照合する
         for it in doc.get("overflow_items", []):
             it["_date"] = d
             it["_overflow"] = True
-            it.setdefault("summary", {"priority": default_priority(it)})
+            apply_priority(it)
             items.setdefault(it["id"], it)
-    apply_epss_followups(list(items.values()))
     return list(items.values())
 
 
-OVERFLOW_PRIORITY = {"critical": "緊急", "high": "高", "medium": "中"}
-# まとめ（vuln-digest-ja の config.json の epss.levels）と同じ段階: EPSS がしきい値以上なら、その優先度を下限にする
-EPSS_LEVELS = [(0.5, "緊急"), (0.1, "高")]
+# 優先度は、まとめ（vuln-digest-ja）が items / overflow_items の各件に付けた priority をそのまま使う。
+# 深刻度・KEV・国内の注意喚起・SSVC・EPSS による判定や、後日の EPSS の続報による引き上げは、まとめ側で済んでいる。
+# priority がない古いデータでは、要約の優先度、それもなければ深刻度だけで決める（KEV などの下限は反映しない）
+SEVERITY_PRIORITY = {"critical": "緊急", "high": "高", "medium": "中"}
 
 
-def higher_priority(a: str, b: str | None) -> str:
-    return a if b is None or PRIO_ORDER.get(a, 9) <= PRIO_ORDER.get(b, 9) else b
+def apply_priority(item: dict) -> None:
+    """まとめが決めた優先度を summary.priority に入れる（表示と並べ替えはこれを使う）。"""
+    s = dict(item.get("summary") or {})
+    prio = item.get("priority")
+    if prio not in PRIO_ORDER:
+        prio = s.get("priority") if s.get("priority") in PRIO_ORDER else \
+            SEVERITY_PRIORITY.get(item.get("severity"), "低")
+    s["priority"] = prio
+    item["summary"] = s
+    if item.get("epss_raised"):
+        item["_epss_raised"] = True
 
 
 def item_flags(item: dict) -> dict:
@@ -487,41 +496,7 @@ def item_flags(item: dict) -> dict:
         "kev": item.get("source") == "kev" or bool(ex.get("kev")),
         "alert": bool(ex.get("alerts")),
         "exploitation": (ex.get("ssvc") or {}).get("exploitation"),  # active / poc / none
-        "epss": (ex.get("epss") or {}).get("score"),
     }
-
-
-def default_priority(item: dict) -> str:
-    """要約のない項目の優先度。まとめの既定の優先度と同じ決め方にする。"""
-    f = item_flags(item)
-    prio = OVERFLOW_PRIORITY.get(item.get("severity"), "低")
-    if f["epss"] is not None:
-        prio = higher_priority(prio, next((p for t, p in EPSS_LEVELS if f["epss"] >= t), None))
-    if f["kev"] or f["alert"] or f["exploitation"] == "active":
-        prio = higher_priority(prio, "高")  # 悪用確認済み・国内で注意喚起が出たものは高以上
-    return prio
-
-
-def apply_epss_followups(items: list[dict]) -> None:
-    """EPSS の続報（製品名がなく照合されない）で上がった優先度を、同じ CVE の項目に反映する。"""
-    raised: dict[str, str] = {}
-    for it in items:
-        if it.get("source") == "epss":
-            to = (it.get("extra") or {}).get("priority_to")
-            for c in it.get("cves") or []:
-                if to in PRIO_ORDER:
-                    raised[c] = higher_priority(to, raised.get(c))
-    for it in items:
-        if it.get("source") == "epss":
-            continue
-        for c in item_cves(it):
-            if c in raised:
-                s = dict(it.get("summary") or {})
-                new = higher_priority(raised[c], s.get("priority")) if s.get("priority") in PRIO_ORDER else raised[c]
-                if new != s.get("priority"):
-                    s["priority"] = new
-                    it["summary"] = s
-                    it["_epss_raised"] = True
 
 
 # ---------------------------------------------------------------- matching
