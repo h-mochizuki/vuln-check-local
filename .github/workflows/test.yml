@@ -16,7 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, python: "3.9" } # README で動くとしている最小の版
+          # README で動くとしている最小の版（RHEL 9 の標準）。ubuntu-latest（26.04）向けの 3.9 はないので 24.04 で動かす
+          - { os: ubuntu-24.04, python: "3.9" }
           - { os: ubuntu-latest, python: "3.13" }
           - { os: windows-latest, python: "3.12" }
     runs-on: ${{ matrix.os }}

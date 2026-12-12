@@ -175,7 +175,7 @@ OSV-Scanner には、見つけたファイルのうち OSV-Scanner が読める�
 python3 -m unittest discover -s tests
 ```
 
-PR と main への push で、GitHub Actions がテストを実行します（Ubuntu の Python 3.9・3.13、Windows の Python 3.12）。
+PR と main への push で、GitHub Actions がテストを実行します（Ubuntu 24.04 の Python 3.9、Ubuntu の Python 3.13、Windows の Python 3.12）。
 
 ## リリース
 
