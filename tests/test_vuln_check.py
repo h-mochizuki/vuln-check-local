@@ -145,6 +145,61 @@ class MatchTest(unittest.TestCase):
 FIXTURE_LEGACY = ROOT / "tests" / "fixtures" / "legacy"
 
 
+class FollowupTest(unittest.TestCase):
+    """載せたあとで悪用の確認などの続報が出た項目。"""
+
+    def fetch(self, followups, days=7, entries=(("OLD", 20), ("RECENT", 3))):
+        today = date.today()
+
+        def day(n):
+            return (today - timedelta(days=n)).isoformat()
+        docs = {}
+        for ident, n in entries:
+            it = {**ghsa(f"GHSA-{ident}", "npm", ident.lower(), "< 2.0.0", "2.0.0"), "_entry": f"CVE-{ident}",
+                  "priority": "中"}
+            docs.setdefault(day(n), {"items": [], "overflow_items": []})["items"].append(it)
+        docs.setdefault(day(20), {"items": []})["items"].append(
+            {**ghsa("GHSA-OTHER", "npm", "other", "< 2.0.0"), "_entry": "CVE-OTHER", "priority": "中"})
+        for source, ident, n, on, exploitation in followups:
+            docs.setdefault(day(on), {"items": []})["items"].append({
+                "id": f"{source}:{ident}", "source": source, "title": f"{source} の続報", "products": [],
+                "extra": {"ssvc": {"exploitation": exploitation}} if exploitation else {}, "priority": "緊急",
+                "_followup": {"date": day(n), "key": f"CVE-{ident}", "cve": f"CVE-{ident}"}})
+        with tempfile.TemporaryDirectory() as d:
+            for name, doc in docs.items():
+                (Path(d) / f"{name}.json").write_text(json.dumps(doc), encoding="utf-8")
+            return {i["id"]: i for i in v.fetch_data(days, Path(d))}
+
+    def test_original_before_window_is_matched(self):
+        items = self.fetch([("kev", "OLD", 20, 1, None)])
+        self.assertTrue(items["GHSA-OLD"]["_earlier"])
+        self.assertNotIn("GHSA-OTHER", items)  # 続報が出ていない項目は足さない
+        (hit,) = v.match_packages(list(items.values()), [v.Pkg("npm", "old", "1.0.0", "package-lock.json")])
+        text = v.fmt_hit(hit)
+        self.assertIn("🚨悪用を確認", text)
+        self.assertIn("CISA KEV に追加（悪用確認済み）", text)
+
+    def test_without_followup_old_item_is_not_included(self):
+        self.assertEqual(set(self.fetch([])), {"GHSA-RECENT"})
+        self.assertNotIn("GHSA-OLD", self.fetch([("kev", "OLD", 20, 10, None)]))   # 続報も期間より前
+        self.assertNotIn("GHSA-OLD", self.fetch([("jvn", "OLD", 20, 1, None)]))    # 引き上げない続報
+
+    def test_followup_marks_recent_item(self):
+        items = self.fetch([("ssvc", "RECENT", 3, 1, "poc")])
+        self.assertNotIn("_earlier", items["GHSA-RECENT"])
+        self.assertEqual(v.item_flags(items["GHSA-RECENT"])["exploitation"], "poc")
+        items = self.fetch([("ssvc", "RECENT", 3, 2, "poc"), ("ssvc", "RECENT", 3, 1, "active")])
+        self.assertEqual(v.item_flags(items["GHSA-RECENT"])["exploitation"], "active")
+
+    def test_missing_original_day_is_ignored(self):
+        self.assertIn("kev:GONE", self.fetch([("kev", "GONE", 40, 1, None)]))
+
+    def test_critical_mark(self):
+        for kw, want in (({"cvss": 9.0}, True), ({"cvss": None, "severity": "critical"}, True), ({"cvss": 8.9}, False)):
+            it = {**ghsa("G", "npm", "a", "< 2"), "severity": "high", **kw}
+            self.assertEqual(v.item_flags(it)["critical"], want)
+
+
 def product(name, releases, purls=()):
     return {"name": name, "label": name, "aliases": [],
             "identifiers": [{"type": "purl", "id": p} for p in purls], "releases": releases}
