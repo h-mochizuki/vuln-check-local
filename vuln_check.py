@@ -440,39 +440,68 @@ def scan_system() -> tuple[list[Pkg], list[str]]:
 
 # ---------------------------------------------------------------- data
 
+def load_day(d: str, data_dir: Path | None) -> dict | None:
+    """d（YYYY-MM-DD）のまとめ。その日のデータがなければ None。"""
+    if data_dir:
+        p = data_dir / f"{d}.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+    req = urllib.request.Request(DATA_URL.format(date=d), headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as res:
+            return json.loads(res.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:  # 新着がなかった日
+            return None
+        raise
+
+
+def day_items(doc: dict, d: str) -> list[dict]:
+    """まとめに載った項目。「上限を超えた項目（要約なし）」として載せた分も含む。"""
+    out = []
+    for it in doc.get("items", []):
+        out.append(it)
+    for it in doc.get("overflow_items", []):
+        it["_overflow"] = True
+        out.append(it)
+    for it in out:
+        it["_date"] = d
+        apply_priority(it)
+    return out
+
+
+RAISING_SOURCES = ("kev", "ssvc", "epss")  # 以前に載せた項目の優先度を引き上げる続報
+
+
 def fetch_data(days: int, data_dir: Path | None) -> list[dict]:
+    """直近 days 日分の項目と、その間に悪用確認などの続報が出た、それより前の項目（_earlier）。
+
+    続報にはパッケージ名やバージョン範囲がなく照合できないので、最初に載せた日のデータから元の項目を取る。
+    元の項目には、続報の内容を _raised に付ける。
+    """
     items, today = {}, date.today()
-    for n in range(days):
-        d = (today - timedelta(days=n)).isoformat()
-        try:
-            if data_dir:
-                p = data_dir / f"{d}.json"
-                if not p.exists():
-                    continue
-                doc = json.loads(p.read_text(encoding="utf-8"))
-            else:
-                req = urllib.request.Request(DATA_URL.format(date=d), headers={"User-Agent": USER_AGENT})
-                with urllib.request.urlopen(req, timeout=30) as res:
-                    doc = json.loads(res.read())
-        except urllib.error.HTTPError as e:
-            if e.code == 404:  # 新着がなかった日
-                continue
-            raise
-        for it in doc.get("items", []):
-            it["_date"] = d
-            apply_priority(it)
+    window = [(today - timedelta(days=n)).isoformat() for n in range(days)]
+    for d in window:
+        for it in day_items(load_day(d, data_dir) or {}, d):
             items.setdefault(it["id"], it)
-        # まとめで「上限を超えた項目（要約なし）」として載せた分も照合する
-        for it in doc.get("overflow_items", []):
-            it["_date"] = d
-            it["_overflow"] = True
-            apply_priority(it)
-            items.setdefault(it["id"], it)
+
+    raised: dict[tuple[str, str], list[dict]] = {}  # (最初に載せた日, 項目のキー) → 続報
+    for it in items.values():
+        o = it.get("_followup") or {}
+        if it.get("source") in RAISING_SOURCES and o.get("date") and o.get("key"):
+            raised.setdefault((o["date"], o["key"]), []).append(it)
+    for d in sorted({d for d, _ in raised} - set(window)):
+        for it in day_items(load_day(d, data_dir) or {}, d):
+            if (d, it.get("_entry")) in raised:
+                it["_earlier"] = True
+                items.setdefault(it["id"], it)
+    for it in items.values():
+        if it.get("_entry"):
+            it["_raised"] = sorted(raised.get((it["_date"], it["_entry"]), []), key=lambda f: f["_date"])
     return list(items.values())
 
 
 # 優先度は、まとめ（vuln-digest-ja）が items / overflow_items の各件に付けた priority をそのまま使う。
-# 深刻度・KEV・国内の注意喚起・SSVC・EPSS による判定や、後日の EPSS の続報による引き上げは、まとめ側で済んでいる。
+# 深刻度・KEV・国内の注意喚起・SSVC・EPSS による判定や、後日の続報（KEV・SSVC・EPSS）による引き上げは、まとめ側で済んでいる。
 # priority がない古いデータでは、要約の優先度、それもなければ深刻度だけで決める（KEV などの下限は反映しない）
 SEVERITY_PRIORITY = {"critical": "緊急", "high": "高", "medium": "中"}
 
@@ -490,13 +519,27 @@ def apply_priority(item: dict) -> None:
         item["_epss_raised"] = True
 
 
+def ssvc_exploitation(item: dict) -> str | None:
+    return ((item.get("extra") or {}).get("ssvc") or {}).get("exploitation")  # active / poc / none
+
+
 def item_flags(item: dict) -> dict:
+    """項目の印。載せた時点の情報に、後日の続報（_raised）で分かったことを加える。"""
     ex = item.get("extra") or {}
+    raised = item.get("_raised") or []
+    found = {ssvc_exploitation(x) for x in [item, *(f for f in raised if f["source"] == "ssvc")]}
     return {
-        "kev": item.get("source") == "kev" or bool(ex.get("kev")),
+        "kev": item.get("source") == "kev" or bool(ex.get("kev")) or any(f["source"] == "kev" for f in raised),
         "alert": bool(ex.get("alerts")),
-        "exploitation": (ex.get("ssvc") or {}).get("exploitation"),  # active / poc / none
+        "exploitation": next((x for x in ("active", "poc", "none") if x in found), None),
+        "critical": (item.get("cvss") or 0) >= 9.0 or item.get("severity") == "critical",
     }
+
+
+def raised_reasons(item: dict) -> list[str]:
+    """後日の続報の内容（例: "2026-12-22 CISA KEV に追加（悪用確認済み）"）。"""
+    return [f'{f["_date"]} ' + ("CISA KEV に追加（悪用確認済み）" if f["source"] == "kev" else f["title"])
+            for f in item.get("_raised") or []]
 
 
 # ---------------------------------------------------------------- matching
@@ -1025,12 +1068,16 @@ def fmt_hit(h: Hit) -> str:
     f = item_flags(h.item)
     marks = [m for m, on in (("🚨悪用を確認", f["kev"] or f["exploitation"] == "active"),
                              ("💥PoC", f["exploitation"] == "poc"), ("🇯🇵注意喚起", f["alert"]),
+                             ("⚠️CVSS 9.0 以上", f["critical"]),
                              ("📈EPSS上昇", h.item.get("_epss_raised"))) if on]
     lines = [
         f"  [{prio}] {h.item['id']}  {title}" + ("  " + " ".join(marks) if marks else ""),
         f"      インストール済み: {h.pkg.ecosystem}:{h.pkg.name} {h.pkg.version}（{h.pkg.where}）",
         f"      判定: {h.reason}",
     ]
+    reasons = raised_reasons(h.item)
+    if reasons:
+        lines.append(f"      続報: {'、'.join(reasons)}（最初に載せた日: {h.item['_date']}）")
     if h.extra.get("backport"):
         lines.append(f"      修正済み: {h.extra['backport']}")
     elif h.extra.get("patched"):
@@ -1092,7 +1139,9 @@ def main() -> int:
         }, ensure_ascii=False, indent=2))
         return 1 if needs_action else 0
 
-    print(f"照合対象: 直近{args.days}日分のまとめ（{len(items)}件）")
+    earlier = sum(1 for it in items if it.get("_earlier"))
+    print(f"照合対象: 直近{args.days}日分のまとめ（{len(items) - earlier}件）"
+          + (f"と、その間に悪用の確認などの続報が出た以前の項目（{earlier}件）" if earlier else ""))
     print(f"解析したファイル: {len(lock_files)}個" + "".join(f"\n  - {f}（{n}件）" for f, n in lock_files))
     if sys_sources:
         print("システム: " + "、".join(sys_sources))
